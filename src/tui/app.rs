@@ -27,9 +27,70 @@ fn preview_text(text: &str) -> String {
         )
     }
 }
+/// The Changes view shows the decision and work left. Structured review
+/// records (including the candidate SHA) stay in the Mission journal.
+fn review_summary(value: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let stage = if value["stage"] == "review" {
+        "Final review"
+    } else {
+        "Audit"
+    };
+    let verdict = value["verdict"].as_str().unwrap_or("No verdict");
+    let mut out = format!("{stage} · {verdict}");
+    for (field, title) in [("required_fixes", "Required fix"), ("findings", "Finding")] {
+        let Some(items) = value[field].as_array() else {
+            continue;
+        };
+        for item in items.iter().take(40) {
+            let level = item
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or(title);
+            let detail = item
+                .as_str()
+                .or_else(|| item.get("detail").and_then(|v| v.as_str()))
+                .unwrap_or("See the Mission journal");
+            let _ = write!(out, "\n  {level} · {detail}");
+            if out.len() > 32000 {
+                return preview_text(&out);
+            }
+        }
+        if items.len() > 40 {
+            let _ = write!(out, "\n  {} more in the Mission journal", items.len() - 40);
+        }
+    }
+    out
+}
+
 use crate::config::{self, ProfileCfg, UiSettings};
 use crate::events::{GateChoice, UiEvent};
 use crate::provider::Probe;
+
+/// A new keyring entry belongs to the saved profile and server, independent
+/// of model selection. Keep reading pre-0.20 entries in their original slots.
+pub(super) fn provider_slot(name: &str, endpoint: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(name.as_bytes());
+    hash.update([0]);
+    hash.update(endpoint.trim().trim_end_matches('/').as_bytes());
+    format!("provider:{:x}", hash.finalize())
+}
+
+fn provider_url(profile: &ProfileCfg) -> Option<String> {
+    let transport = config::Transport::from_kind(profile.kind.as_deref()).ok()?;
+    (!transport.is_account()).then(|| transport.resolve_url(profile.base_url.as_deref()))
+}
+
+fn saved_slot(name: &str, profile: &ProfileCfg) -> Option<String> {
+    let url = provider_url(profile)?;
+    match profile.keyring {
+        Some(true) => Some(provider_slot(name, &url)),
+        None if name != "svc:web" && !name.starts_with("provider:") => Some(name.to_owned()),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -72,6 +133,11 @@ pub enum Hit {
     Commands,
     ModalBody,
     Command(Command),
+    Home(Command),
+    Suggest(usize),
+    Provider(ProvType),
+    ProviderField(Field),
+    PickerItem(usize),
     /// Transcript row owner: group id + item id (None = group row).
     Activity(u64, Option<u64>),
     /// Permission decision button. The u64 is the ask's id — a stale
@@ -79,6 +145,7 @@ pub enum Hit {
     /// took its place before the next frame.
     Perm(GateChoice, u64),
     Setting(usize),
+    Section(SettingsPage),
     /// Wheel-scrollable details modal body.
     ViewScroll,
     /// The chat input box — clicking focuses it (exits transcript nav).
@@ -181,7 +248,7 @@ pub enum AuthMode {
 impl AuthMode {
     pub const ALL: [AuthMode; 3] = [AuthMode::None, AuthMode::ApiKey, AuthMode::Advanced];
     pub fn name(self) -> &'static str {
-        ["None", "API Key", "Advanced…"][self as usize]
+        ["None", "API key", "Environment variable"][self as usize]
     }
 }
 
@@ -219,6 +286,23 @@ pub enum Field {
     Cancel,
 }
 impl Field {
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Name => "Give this connection a short name, such as work or home.",
+            Self::BaseUrl => "Paste the server address, including /v1 if your provider needs it.",
+            Self::Model => "Press Enter for the list, or type the exact model ID.",
+            Self::Auth => "Use ← → to choose how this server checks your identity.",
+            Self::CredSrc | Self::KeyEnv => {
+                "Type the variable name only. Keep the key in your environment."
+            }
+            Self::ApiKey => "Paste a key here. Sui hides it as you type.",
+            Self::Store => "Use ← → to choose where a new key is saved.",
+            Self::SignIn => "Press Enter to start sign-in. You can come back here with Esc.",
+            Self::Test => "Sends one small request to this model. Usage charges may apply.",
+            Self::Save => "Save this connection for your projects.",
+            Self::Cancel => "Discard these edits and go back.",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Field::Name => "Profile name",
@@ -240,6 +324,7 @@ impl Field {
 pub struct ProvForm {
     pub name: Buf,
     pub ptype: ProvType,
+    responses: bool,
     pub base_url: Buf,
     pub auth: AuthMode,
     pub key_env: Buf,
@@ -255,6 +340,7 @@ pub struct ProvForm {
 impl ProvForm {
     pub fn new(ptype: ProvType) -> Self {
         let mut f = Self {
+            responses: false,
             name: Buf::from(&ptype.name().to_lowercase()),
             ptype,
             base_url: Buf::from(ptype.default_url()),
@@ -294,6 +380,9 @@ impl ProvForm {
                 "choose Sign in to connect your account".into()
             };
         }
+        if ptype == ProvType::Custom {
+            f.name.set("custom");
+        }
         if ptype == ProvType::Ollama {
             f.name.set("ollama");
         }
@@ -303,13 +392,27 @@ impl ProvForm {
     /// Rebuild the form for an existing profile. `has_stored_key` tells the
     /// form whether a keyring/session key exists for it.
     pub fn from_existing(name: &str, p: &ProfileCfg, has_stored_key: bool) -> Self {
-        let base = p.base_url.as_deref().unwrap_or("");
+        let transport = config::Transport::from_kind(p.kind.as_deref()).unwrap_or_default();
+        let base = p
+            .base_url
+            .as_deref()
+            .unwrap_or_else(|| transport.default_url());
         let ptype = if p.kind.as_deref() == Some("codex-oauth") {
             ProvType::Codex
         } else if p.kind.as_deref() == Some("copilot") {
             ProvType::Copilot
         } else if p.kind.as_deref() == Some("ollama") {
             ProvType::Ollama
+        } else if transport == config::Transport::OpenaiResponses
+            || (p.key_env.is_some()
+                && ![ProvType::DeepSeek, ProvType::OpenRouter]
+                    .iter()
+                    .any(|preset| {
+                        p.key_env.as_deref() == Some(preset.default_env())
+                            && base == preset.default_url()
+                    }))
+        {
+            ProvType::Custom
         } else if base == ProvType::DeepSeek.default_url() {
             ProvType::DeepSeek
         } else if base == ProvType::OpenRouter.default_url() {
@@ -319,17 +422,24 @@ impl ProvForm {
         };
         let mut f = Self::new(ptype);
         f.name.set(name);
+        f.responses = transport == config::Transport::OpenaiResponses;
+        if p.api_key.is_some() {
+            f.store = Store::ConfigFile;
+        }
         f.base_url.set(if base.is_empty() {
             ptype.default_url()
         } else {
             base
         });
-        f.model.set(p.model.as_deref().unwrap_or(""));
+        f.model
+            .set(&p.model.clone().unwrap_or_else(|| transport.default_model()));
         if matches!(ptype, ProvType::Custom | ProvType::Ollama) {
-            f.auth = if let Some(env) = &p.key_env {
+            f.auth = if has_stored_key || p.keyring == Some(true) {
+                AuthMode::ApiKey
+            } else if let Some(env) = &p.key_env {
                 f.key_env.set(env);
                 AuthMode::Advanced
-            } else if has_stored_key || p.api_key.is_some() {
+            } else if p.api_key.is_some() {
                 AuthMode::ApiKey
             } else {
                 AuthMode::None
@@ -342,13 +452,15 @@ impl ProvForm {
     pub fn refresh_endpoint(&mut self) {
         self.endpoint = if self.transport().is_account() {
             self.transport().default_url().into()
-        } else if self.ptype == ProvType::Codex {
-            "codex://oauth — reuses `codex login` or `sui auth`".into()
+        } else if self.base_url.text().trim().is_empty() {
+            "Enter a server address".into()
         } else {
-            format!(
-                "{}/chat/completions",
-                self.base_url.text().trim_end_matches('/')
-            )
+            let path = if self.responses {
+                "responses"
+            } else {
+                "chat/completions"
+            };
+            format!("{}/{path}", self.base_url.text().trim_end_matches('/'))
         };
     }
 
@@ -406,6 +518,7 @@ impl ProvForm {
             ProvType::Codex => Transport::CodexOauth,
             ProvType::Copilot => Transport::Copilot,
             ProvType::Ollama => Transport::Ollama,
+            _ if self.responses => Transport::OpenaiResponses,
             _ => Transport::ChatCompletions,
         }
     }
@@ -415,6 +528,7 @@ impl ProvForm {
                 config::Transport::CodexOauth => "codex-oauth",
                 config::Transport::Copilot => "copilot",
                 config::Transport::Ollama => "ollama",
+                config::Transport::OpenaiResponses => "openai-responses",
                 _ => return None,
             }
             .into(),
@@ -439,65 +553,83 @@ impl ProvForm {
             _ => {}
         }
     }
-    /// Key the form would use for fetches/probes: typed key, else the
-    /// provider's conventional env var, else the advanced env var.
+    fn uses_api_key(&self) -> bool {
+        self.auth == AuthMode::ApiKey
+            || matches!(self.ptype, ProvType::DeepSeek | ProvType::OpenRouter)
+    }
+
     fn effective_key(&self) -> Option<String> {
-        if self.transport().is_account() {
+        if self.auth == AuthMode::Advanced {
+            return std::env::var(self.key_env.text())
+                .ok()
+                .filter(|s| !s.is_empty());
+        }
+        if !self.uses_api_key() {
             return None;
         }
         let typed = self.key.text();
-        if !typed.is_empty() {
-            return Some(typed);
-        }
-        if self.auth == AuthMode::Advanced {
-            return std::env::var(self.key_env.text()).ok();
-        }
-        match self.ptype {
-            ProvType::Codex => None, // OAuth session, no API key
-            ProvType::Custom | ProvType::Ollama => match self.auth {
-                AuthMode::Advanced => std::env::var(self.key_env.text()).ok(),
-                _ => None,
-            },
-            _ => std::env::var(self.ptype.default_env()).ok(),
+        if typed.is_empty() {
+            std::env::var(self.ptype.default_env())
+                .ok()
+                .filter(|s| !s.is_empty())
+        } else {
+            Some(typed)
         }
     }
-    /// Map the form onto SaveProfile inputs: (key_env to persist, typed
-    /// key, chosen store). Known providers persist their conventional
-    /// env-var name so headless/CLI env auth keeps working even though the
-    /// form never shows it.
-    fn save_inputs(&self) -> (Option<String>, Option<String>, Store) {
-        if self.transport().is_account() {
-            return (None, None, self.store);
+
+    fn validate(&self, profiles: &BTreeMap<String, ProfileCfg>) -> Result<(), &'static str> {
+        let name = self.name.text();
+        let existing = self.editing.as_deref();
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Use 1–64 letters, numbers, hyphens or underscores for the name.");
+        }
+        if existing != Some(&name) && profiles.contains_key(&name) {
+            return Err("Name in use. Pick a new name or open the existing profile.");
+        }
+        if !self.transport().is_account() {
+            if config::validate_setup_url(&self.endpoint_url()).is_err() {
+                return Err("Enter an HTTP(S) address without a key, password or query.");
+            }
+            if let Some(original) = existing.and_then(|n| profiles.get(n)) {
+                let old = self.transport().resolve_url(original.base_url.as_deref());
+                if old != self.endpoint_url().trim_end_matches('/') {
+                    return Err("For a different server, go back and select Add provider.");
+                }
+            }
+        }
+        if self.cur_field() != Field::Model {
+            let model = self.model.text();
+            if model.trim().is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+                return Err("Select a model or enter its ID before testing or saving.");
+            }
         }
         if self.auth == AuthMode::Advanced {
-            let env = self.key_env.text();
-            return (
-                if env.is_empty() { None } else { Some(env) },
-                None,
-                self.store,
-            );
-        }
-        let key = self.key.text();
-        let key = if key.is_empty() { None } else { Some(key) };
-        match self.ptype {
-            ProvType::Codex => (None, None, self.store), // OAuth, nothing to persist
-            ProvType::DeepSeek | ProvType::OpenRouter => {
-                (Some(self.ptype.default_env().to_string()), key, self.store)
+            let var = self.key_env.text();
+            if var.is_empty()
+                || var.as_bytes()[0].is_ascii_digit()
+                || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err("Enter a variable name such as MY_API_KEY.");
             }
-            ProvType::Copilot => (None, None, self.store),
-            ProvType::Custom | ProvType::Ollama => match self.auth {
-                AuthMode::None => (None, None, self.store),
-                AuthMode::ApiKey => (None, key, self.store),
-                AuthMode::Advanced => {
-                    let env = self.key_env.text();
-                    (
-                        if env.is_empty() { None } else { Some(env) },
-                        None,
-                        self.store,
-                    )
-                }
-            },
         }
+        Ok(())
+    }
+    fn save_inputs(&self) -> (Option<String>, Option<String>, Store) {
+        let env = match self.ptype {
+            ProvType::DeepSeek | ProvType::OpenRouter => Some(self.ptype.default_env().to_owned()),
+            _ if self.auth == AuthMode::Advanced => Some(self.key_env.text()),
+            _ => None,
+        };
+        let key = self
+            .uses_api_key()
+            .then(|| self.key.text())
+            .filter(|s| !s.is_empty());
+        (env, key, self.store)
     }
 }
 
@@ -541,9 +673,10 @@ impl Picker {
 pub enum PickTarget {
     ProvModel, // into ProvForm.model
     Role(Role),
-    ModelForRole(String), // after profile chosen → pick model
-    NewProvider,          // provider type → open its form
+    ModelForRole(Role, String), // after profile chosen → pick model
+    NewProvider,                // provider type → open its form
     Session,
+    Mission,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -553,6 +686,21 @@ pub enum Role {
     Worker,
     Auditor,
 }
+pub(super) fn saved_role(saved: &crate::session::SavedSession) -> Role {
+    if saved
+        .events
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "task")
+        .and_then(|e| e["data"]["mode"].as_str())
+        .is_some_and(|m| m.starts_with("mission-"))
+    {
+        Role::Orchestrator
+    } else {
+        Role::Solo
+    }
+}
+
 impl Role {
     pub const ALL: [Role; 4] = [Role::Solo, Role::Orchestrator, Role::Worker, Role::Auditor];
     pub fn name(self) -> &'static str {
@@ -776,6 +924,7 @@ pub struct TaskRow {
     pub id: String,
     pub status: String,
     pub owned: String,
+    pub objective: String,
     pub sha: String,
 }
 
@@ -793,6 +942,10 @@ pub enum Modal {
         summary: String,
         reply: UnboundedSender<GateChoice>,
     },
+    ConfirmMission {
+        id: String,
+    },
+    ConfirmLocalAccess,
     ConfirmTest {
         name: String,
     }, // warn: probe costs one small request
@@ -814,7 +967,8 @@ pub enum Modal {
 #[derive(Clone, PartialEq)]
 pub enum TextTarget {
     Workspace,
-    Acceptance,
+    Acceptance(Option<usize>),
+    RequestLimit,
     WebKey,
 }
 
@@ -848,6 +1002,10 @@ pub enum Effect {
     RunMission {
         task: String,
         run: u64,
+        resume: Option<String>,
+    },
+    ListMissions {
+        request: u64,
     },
     Stop,
     Quit,
@@ -855,6 +1013,7 @@ pub enum Effect {
     TestWeb,
     SaveProfile {
         name: String,
+        keep_key: bool,
         base_url: String,
         model: String,
         key_env: Option<String>,
@@ -867,6 +1026,7 @@ pub enum Effect {
     SaveUi,
     /// Export this session's journals to a sanitized report file.
     ExportRun,
+    ShowMcp,
     ListSessions {
         request: u64,
     },
@@ -897,6 +1057,16 @@ pub enum Effect {
     Mouse(bool),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MissionMeter {
+    pub seconds: u64,
+    pub used: usize,
+    pub limit: usize,
+    pub repairs: usize,
+    pub completed: usize,
+    pub total: usize,
+}
+
 pub struct App {
     pub screen: Screen,
     pub tab: Tab,
@@ -905,6 +1075,8 @@ pub struct App {
     pub viewport: std::cell::Cell<ratatui::layout::Rect>,
     pub mode: Mode,
     pub input: Buf,
+    pub(super) suggestion: usize,
+    dismiss_suggestions: bool,
     /// Activity transcript: one group per submitted run. Display state
     /// (folding, live previews) lives here only — model-visible history
     /// and journals are untouched by expansion/collapse.
@@ -950,6 +1122,7 @@ pub struct App {
     pub diff_text: String,
     pub diff_stale: bool,
     pub accepted_sha: Option<String>,
+    pub candidate_base: Option<String>,
     pub audit: Option<String>,
     pub usage: BTreeMap<(String, String), UsageTotals>, // (agent, model) → totals
     pub last_requests: BTreeMap<String, crate::events::RequestDetails>,
@@ -961,6 +1134,9 @@ pub struct App {
     pub workspace: PathBuf,
     pub running: bool,
     pub stage: String,
+    pub mission_progress: Option<MissionMeter>,
+    pub mission_checks: std::collections::VecDeque<(bool, String)>,
+    pub checks_omitted: usize,
     pub started: Option<Instant>,
     pub outcome: String,
     pub modal: Option<Modal>,
@@ -1061,7 +1237,7 @@ impl App {
             rx.recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap_or(false)
         });
-        let ui_web_access = ui.web_access.clone();
+        let ui_web_access = super::settings::web_access(&ui).0;
         let ui_web_key_env = ui.web_key_env.clone();
         let mut session_keys = BTreeMap::new();
         let mut web_key = None;
@@ -1072,23 +1248,20 @@ impl App {
             // arrives inside a shared deadline — missing entries behave
             // exactly like NoEntry (session-only), never a startup hang.
             let (tx, rx) = std::sync::mpsc::channel();
-            // (keyring entry name, is the web-search key slot) — the bool
-            // keeps a profile literally named "web" distinct from it.
-            // The web slot itself is namespaced "svc:web": profile slots
-            // share the flat `sui` service namespace, so the plain "web"
-            // slot both collided with a `web` profile AND let an Exa key
-            // be sent to a provider endpoint (or vice versa). Legacy
-            // "web" is still read as a fallback — only when no profile
-            // claims it — and only wins when the namespaced slot is empty.
-            let mut names: Vec<(String, bool)> =
-                profiles.keys().map(|k| (k.clone(), false)).collect();
+            // Keep the web service and provider slots separate even for
+            // a profile literally called "web". Read the old web slot first
+            // only if no profile claims it.
+            let mut names: Vec<_> = profiles
+                .iter()
+                .filter_map(|(name, p)| Some((name.clone(), saved_slot(name, p)?, false)))
+                .collect();
             if !profiles.contains_key("web") {
-                names.push(("web".into(), true));
+                names.push(("web".into(), "web".into(), true));
             }
-            names.push(("svc:web".into(), true));
+            names.push(("svc:web".into(), "svc:web".into(), true));
             std::thread::spawn(move || {
-                for (name, is_web) in names {
-                    let r = keyring::Entry::new("sui", &name)
+                for (name, slot, is_web) in names {
+                    let r = keyring::Entry::new("sui", &slot)
                         .and_then(|e| e.get_password())
                         .ok();
                     if tx.send((name, is_web, r)).is_err() {
@@ -1137,6 +1310,8 @@ impl App {
                 _ => Mode::Solo,
             },
             input: Buf::new(),
+            suggestion: 0,
+            dismiss_suggestions: false,
             groups: {
                 // session group 0: runtime notes, never collapses
                 let mut g = ActGroup {
@@ -1185,6 +1360,7 @@ impl App {
             diff_text: String::new(),
             diff_stale: true,
             accepted_sha: None,
+            candidate_base: None,
             audit: None,
             usage: BTreeMap::new(),
             last_requests: BTreeMap::new(),
@@ -1194,6 +1370,9 @@ impl App {
             ui,
             workspace,
             running: false,
+            mission_progress: None,
+            mission_checks: Default::default(),
+            checks_omitted: 0,
             stage: "idle".into(),
             started: None,
             outcome: String::new(),
@@ -1216,7 +1395,7 @@ impl App {
             dialog_scroll: std::cell::Cell::new(0),
             dialog_max_scroll: std::cell::Cell::new(0),
             form_stash: None,
-            settings_sel: 0,
+            settings_sel: 1,
             status: String::new(),
             cancel: Arc::new(tokio::sync::Notify::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -1226,12 +1405,7 @@ impl App {
             web: None,
             // [ui] web_access wins; absent → inherit [web].access so a
             // config-set policy isn't silently reset by opening the TUI.
-            web_access: match ui_web_access.as_deref() {
-                Some("auto") => crate::web::WebAccess::Auto,
-                Some("ask") => crate::web::WebAccess::Ask,
-                Some("off") => crate::web::WebAccess::Off,
-                _ => crate::web::load_cfg(None).access,
-            },
+            web_access: ui_web_access,
             web_key_env: ui_web_key_env,
             web_key,
             run_dir: None,
@@ -1246,6 +1420,26 @@ impl App {
     }
 
     // ── model resolution ────────────────────────────────────────────
+    /// A login or save also reloads edits made by other windows. A cached
+    /// secret must not follow a reused profile name to another destination.
+    pub(super) fn replace_profiles(&mut self, profiles: BTreeMap<String, ProfileCfg>) {
+        self.session_keys.retain(|name, _| {
+            let (Some(old), Some(new)) = (self.profiles.get(name), profiles.get(name)) else {
+                return false;
+            };
+            provider_url(old).is_some_and(|url| provider_url(new).as_ref() == Some(&url))
+                && old.keyring == new.keyring
+                && old.key_env == new.key_env
+                && old.api_key == new.api_key
+        });
+        self.profiles = profiles;
+    }
+
+    pub(super) fn matches_server(&self, name: &str, url: &str) -> bool {
+        self.profiles.get(name).and_then(provider_url).as_deref()
+            == Some(url.trim().trim_end_matches('/'))
+    }
+
     /// Resolve a profile into a concrete (base_url, key, model). Session
     /// keys override env; nothing is persisted here.
     pub fn resolve(&self, name: &str) -> Option<(String, Option<String>, String)> {
@@ -1269,28 +1463,15 @@ impl App {
     }
 
     pub fn role_profile(&self, r: Role) -> Option<String> {
-        match r {
-            Role::Solo => self.ui.solo_profile.clone(),
-            Role::Orchestrator => self.ui.orchestrator_profile.clone(),
-            Role::Worker => self.ui.worker_profile.clone(),
-            Role::Auditor => self
-                .ui
-                .auditor_profile
-                .clone()
-                .or_else(|| self.ui.orchestrator_profile.clone()),
-        }
-        // Fallback prefers an explicitly configured profile: the
-        // auto-registered `codex` entry (injected when an OAuth session is
-        // merely detected) must not silently take over the default role.
-        .or_else(|| {
-            self.profiles
-                .keys()
-                .find(|n| {
-                    !config::Transport::from_kind(self.profiles[*n].kind.as_deref())
-                        .is_ok_and(|t| t.is_account())
-                })
-                .or_else(|| self.profiles.keys().next())
-                .cloned()
+        super::settings::resolve_role(&self.ui, &self.profiles, r)
+            .0
+            .map(str::to_owned)
+    }
+
+    pub fn model_for_role(&self, role: Role) -> Option<&str> {
+        super::settings::role_model(&self.ui, role).or_else(|| {
+            let name = super::settings::resolve_role(&self.ui, &self.profiles, role).0?;
+            self.profiles.get(name)?.model.as_deref()
         })
     }
 
@@ -1725,6 +1906,46 @@ impl App {
                     ),
                 });
             }
+            UiEvent::MissionCheck {
+                run,
+                kind,
+                command,
+                ok,
+                elapsed_ms,
+            } => {
+                let text = format!(
+                    "{kind} {} ({elapsed_ms}ms) · {command}",
+                    if ok { "passed" } else { "failed" }
+                );
+                if self.mission_checks.len() == 40 {
+                    self.mission_checks.pop_front();
+                    self.checks_omitted += 1;
+                }
+                self.mission_checks.push_back((ok, preview_text(&text)));
+                self.apply_event(UiEvent::Phase {
+                    run,
+                    agent: "mission".into(),
+                    text,
+                });
+            }
+            UiEvent::MissionProgress {
+                seconds,
+                used,
+                limit,
+                repairs,
+                completed,
+                total,
+                ..
+            } => {
+                self.mission_progress = Some(MissionMeter {
+                    seconds,
+                    used,
+                    limit,
+                    repairs,
+                    completed,
+                    total,
+                });
+            }
             UiEvent::MissionState(s) => {
                 self.stage = s;
             }
@@ -1735,6 +1956,7 @@ impl App {
                     .flatten()
                     .map(|t| TaskRow {
                         id: t["id"].as_str().unwrap_or("?").into(),
+                        objective: t["objective"].as_str().unwrap_or_default().into(),
                         status: t["status"].as_str().unwrap_or("planned").into(),
                         owned: t["owned_paths"]
                             .as_array()
@@ -1747,13 +1969,15 @@ impl App {
                     })
                     .collect();
             }
-            UiEvent::ChangeSet { files, sha } => {
+            UiEvent::ChangeSet { files, sha, base } => {
+                self.candidate_base = Some(base);
+                self.diff_text.clear();
                 self.changes = files;
                 self.accepted_sha = sha;
                 self.diff_stale = true;
             }
             UiEvent::AuditResult(v) => {
-                self.audit = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                self.audit = Some(review_summary(&v));
             }
             UiEvent::RunDone {
                 run,
@@ -1761,6 +1985,7 @@ impl App {
                 accepted_sha,
             } => {
                 self.running = false;
+                self.diff_stale = true;
                 if matches!(
                     self.status.as_str(),
                     "stopping…" | "stop the current task first"
@@ -1989,6 +2214,14 @@ impl App {
                     self.scroll_dialog(if up { -3 } else { 3 });
                     return;
                 }
+                if let Some(Modal::Picker(p)) = &mut self.modal {
+                    p.sel = if up {
+                        p.sel.saturating_sub(1)
+                    } else {
+                        (p.sel + 1).min(p.filtered().len().saturating_sub(1))
+                    };
+                    return;
+                }
                 if let Some(Modal::Commands { filter, sel }) = &mut self.modal {
                     *sel = if up {
                         sel.saturating_sub(1)
@@ -2083,7 +2316,53 @@ impl App {
                     }
                 }
             }
+            Some(Hit::ProviderField(field)) => {
+                if let Some(Modal::Provider(f)) = &mut self.modal {
+                    if let Some(i) = f.fields().iter().position(|v| *v == field) {
+                        f.focus = i;
+                        if matches!(
+                            field,
+                            Field::Test
+                                | Field::Save
+                                | Field::Cancel
+                                | Field::SignIn
+                                | Field::Store
+                                | Field::Auth
+                                | Field::Model
+                        ) {
+                            self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                    }
+                }
+            }
+            Some(Hit::PickerItem(i)) => {
+                if let Some(Modal::Picker(p)) = &mut self.modal {
+                    if matches!(
+                        p.target,
+                        PickTarget::Role(_) | PickTarget::ModelForRole(..) | PickTarget::ProvModel
+                    ) && i < p.filtered().len()
+                    {
+                        p.sel = i;
+                        self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                }
+            }
+            Some(Hit::Provider(kind)) if matches!(&self.modal,Some(Modal::Picker(p)) if p.target==PickTarget::NewProvider && p.filtered().iter().any(|item|item.value==kind.name())) =>
+            {
+                self.modal = self.pick(PickTarget::NewProvider, kind.name().into());
+            }
             Some(Hit::Commands) if self.modal.is_none() => self.open_commands(),
+            Some(Hit::Home(c)) if self.modal.is_none() && super::slime::is_home(self) => {
+                if c == Command::RunMission {
+                    if !self.input.text().starts_with('/') {
+                        self.input.set(&format!("/run {}", self.input.text()));
+                        self.hist_i = None;
+                    }
+                } else {
+                    self.command(c);
+                }
+            }
+            Some(Hit::Suggest(i)) if self.suggestions().contains(&i) => self.fill_suggestion(i),
             Some(Hit::Command(c)) if matches!(self.modal, Some(Modal::Commands { .. })) => {
                 if c.unavailable(self).is_none() {
                     self.modal = None;
@@ -2092,6 +2371,9 @@ impl App {
                 }
             }
             Some(Hit::Tab(t)) if self.modal.is_none() => self.command(Command::View(t)),
+            Some(Hit::Section(page)) if self.modal.is_none() && self.tab == Tab::Settings => {
+                self.open_settings_page(page);
+            }
             Some(Hit::Setting(i)) if self.modal.is_none() && self.tab == Tab::Settings => {
                 self.settings_sel = i;
                 self.settings_activate(i);
@@ -2340,11 +2622,15 @@ impl App {
     fn rebuild_web(&mut self) {
         let mut c = crate::web::load_cfg(None);
         c.access = self.web_access;
-        c.api_key = self.web_key.clone().or_else(|| {
-            self.web_key_env
-                .as_deref()
-                .and_then(|e| std::env::var(e).ok())
-        });
+        c.api_key = self
+            .web_key
+            .clone()
+            .or_else(|| {
+                self.web_key_env
+                    .as_deref()
+                    .and_then(|e| std::env::var(e).ok())
+            })
+            .or(c.api_key);
         self.web = Some(crate::web::WebService::new(c));
     }
 
@@ -2372,6 +2658,57 @@ impl App {
     pub fn key(&mut self, k: KeyEvent) {
         self.handle_key(k);
         self.sync_layout();
+    }
+
+    pub(super) fn suggestions(&self) -> Vec<usize> {
+        if self.dismiss_suggestions
+            || self.viewport.get().width < 18
+            || self.viewport.get().height < 12
+            || self.tab != Tab::Chat
+            || self.modal.is_some()
+            || self.nav
+            || self.running
+            || self.resume_pending
+        {
+            return Vec::new();
+        }
+        self.input
+            .command_prefix()
+            .map(|p| super::commands::suggestions(&p))
+            .unwrap_or_default()
+    }
+
+    fn fill_suggestion(&mut self, i: usize) {
+        let (name, command, _) = super::commands::SLASH[i];
+        self.input.set(name);
+        if command == Command::RunMission {
+            self.input.insert(' ');
+        }
+        self.suggestion = 0;
+        self.dismiss_suggestions = true;
+        self.hist_i = None;
+    }
+
+    fn complete_command(&mut self, code: KeyCode) -> bool {
+        let matches = self.suggestions();
+        let n = matches.len();
+        if n == 0 {
+            return false;
+        }
+        let selected = self.suggestion.min(n - 1);
+        match code {
+            KeyCode::Up => self.suggestion = (selected + n - 1) % n,
+            KeyCode::Down => self.suggestion = (selected + 1) % n,
+            KeyCode::Esc => self.dismiss_suggestions = true,
+            KeyCode::Tab => self.fill_suggestion(matches[selected]),
+            KeyCode::Enter => {
+                self.fill_suggestion(matches[selected]);
+                // No completion alone can execute a Mission.
+                return self.input.text() == "/run ";
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn handle_key(&mut self, k: KeyEvent) {
@@ -2460,6 +2797,36 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if !ctrl
+            && matches!(
+                k.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Esc | KeyCode::Enter
+            )
+            && self.complete_command(k.code)
+        {
+            return;
+        }
+        if matches!(
+            k.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.suggestion = 0;
+            self.dismiss_suggestions = false;
+        }
+        if self.tab == Tab::Settings && !ctrl {
+            let step = match k.code {
+                KeyCode::Right | KeyCode::Tab => 1,
+                KeyCode::Left | KeyCode::BackTab => -1,
+                _ => 0,
+            };
+            if step != 0 {
+                let rows = self.settings_rows();
+                let page = rows[self.settings_selection(&rows)].page();
+                let next = (page as isize + step).rem_euclid(SettingsPage::ALL.len() as isize);
+                self.open_settings_page(SettingsPage::ALL[next as usize]);
+                return;
+            }
         }
         if let Some(i) = self.panel_scroll_index() {
             match k.code {
@@ -2564,37 +2931,22 @@ impl App {
                             self.status = "usage: /run <mission objective> — Enter chats with the coordinator".into();
                             return;
                         }
-                        match task.as_str() {
-                            "/mission" => {
-                                self.command(Command::Mode(Mode::Mission));
-                                self.input.clear();
-                            }
-                            "/solo" => {
-                                self.command(Command::Mode(Mode::Solo));
-                                self.input.clear();
-                            }
-                            "/export" => {
-                                self.command(Command::Export);
-                                self.input.clear();
-                            }
-                            "/resume" => {
-                                self.command(Command::Sessions);
-                                self.input.clear();
-                            }
-                            "/help" => {
-                                self.command(Command::Help);
-                                self.input.clear();
-                            }
-                            _ => {
-                                self.status = format!(
-                                    "unknown command '{task}' — /mission /solo /resume /export /help"
-                                );
-                            }
+                        if let Some(&(_, command, _)) = super::commands::SLASH
+                            .iter()
+                            .find(|(name, ..)| *name == task)
+                        {
+                            self.input.clear();
+                            self.dismiss_suggestions = false;
+                            self.hist_i = None;
+                            self.command(command);
+                        } else {
+                            self.status = "unknown command · type / for commands".into();
                         }
                         return;
                     }
                     self.submit_task(task, false);
                 } else if self.tab == Tab::Settings {
+                    self.settings_sel = self.settings_selection(&self.settings_rows());
                     self.settings_activate(self.settings_sel);
                 }
             }
@@ -2680,6 +3032,8 @@ impl App {
     }
 
     pub fn paste(&mut self, s: &str) {
+        self.suggestion = 0;
+        self.dismiss_suggestions = false;
         self.handle_paste(s);
         self.sync_layout();
     }
@@ -2732,7 +3086,7 @@ impl App {
             }
             Some(Modal::Provider(f)) => {
                 if let Some(b) = f.cur() {
-                    b.insert_str(s);
+                    b.insert_str(s.trim());
                     f.refresh_endpoint();
                 }
             }
@@ -2782,6 +3136,7 @@ impl App {
             return;
         }
         self.mode = mode;
+        self.mission_progress = None;
         self.sidebar = mode == Mode::Mission;
         self.ui.mode = Some(
             if mode == Mode::Solo {
@@ -2819,6 +3174,54 @@ impl App {
                 filter: Buf::new(),
                 sel: 0,
             });
+        }
+    }
+
+    pub fn missions_loaded(
+        &mut self,
+        request: u64,
+        result: Result<crate::mission::persistence::Recent, String>,
+    ) {
+        let Some(Modal::Picker(p)) = &mut self.modal else {
+            return;
+        };
+        if p.target != PickTarget::Mission || p.catalog_request != Some(request) {
+            return;
+        }
+        p.loading = false;
+        match result {
+            Ok(recent) => {
+                let incomplete = recent.omitted > 0 || recent.scan_truncated;
+                p.items = recent
+                    .runs
+                    .into_iter()
+                    .filter(|r| r.status["resumable"] == true)
+                    .map(|r| {
+                        let done = r.status["completed"].as_array().map_or(0, Vec::len);
+                        let total = r.status["total"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "?".into());
+                        let suffix = &r.id[r.id.len().saturating_sub(8)..];
+                        PickerItem {
+                            label: format!("{suffix}  {done}/{total}  {}", r.title),
+                            value: r.id,
+                        }
+                    })
+                    .collect();
+                p.title = if p.items.is_empty() {
+                    "No resumable Missions at current HEAD".into()
+                } else {
+                    "Resume a Mission · saved tasks · Enter to review".into()
+                };
+                if incomplete {
+                    p.title.push_str(" · partial list");
+                }
+            }
+            Err(e) => {
+                p.title = "Could not read saved Missions".into();
+                self.status = format!("Missions · {e}");
+            }
         }
     }
 
@@ -2863,10 +3266,14 @@ impl App {
         self.changes.clear();
         self.audit = None;
         self.accepted_sha = None;
+        self.candidate_base = None;
         self.diff_stale = true;
         self.history.clear();
         self.hist_i = None;
         self.stage.clear();
+        self.mission_progress = None;
+        self.mission_checks.clear();
+        self.checks_omitted = 0;
         self.started = None;
         self.outcome = "resumed (historical evidence)".into();
         self.scroll = 0;
@@ -2994,23 +3401,20 @@ impl App {
             }
         }
         self.run_dir = Some(dir);
-        self.mode = if saved
-            .events
-            .iter()
-            .rev()
-            .find(|e| e["type"] == "task")
-            .and_then(|e| e["data"]["mode"].as_str())
-            .is_some_and(|m| m.starts_with("mission-"))
-        {
+        let role = saved_role(saved);
+        self.mode = if role == Role::Orchestrator {
             Mode::Mission
         } else {
             Mode::Solo
         };
-        if self.mode == Mode::Mission {
-            self.ui.orchestrator_profile = Some(profile.into());
-        } else {
-            self.ui.solo_profile = Some(profile.into());
-        }
+        self.sidebar = self.mode == Mode::Mission;
+        let pinned = self.profiles.get(profile).and_then(|p| p.model.as_deref())
+            != Some(saved.header.model.as_str());
+        self.set_role(
+            role,
+            profile.to_owned(),
+            pinned.then(|| saved.header.model.clone()),
+        );
         self.tab = Tab::Chat;
         self.running = false;
         self.resume_pending = false;
@@ -3019,10 +3423,16 @@ impl App {
     }
 
     fn submit_task(&mut self, task: String, execute_mission: bool) {
+        self.begin_task(task, execute_mission, None);
+    }
+
+    fn begin_task(&mut self, task: String, execute_mission: bool, resume: Option<String>) {
         if task.trim().is_empty() || self.running || self.resume_pending {
             return;
         }
-        self.input.clear();
+        if resume.is_none() {
+            self.input.clear();
+        }
         // one activity group per submitted task — events with
         // this run id route here until RunDone
         self.next_run += 1;
@@ -3044,19 +3454,43 @@ impl App {
             tools_bad: 0,
             tools_other: 0,
         });
-        self.history.push(task.clone());
+        if resume.is_none() {
+            self.history.push(task.clone());
+        }
         if self.history.len() > 200 {
             self.history.remove(0);
         }
         self.hist_i = None;
         self.running = true;
+        self.status.clear();
+        self.mission_progress = None;
+        self.stage.clear();
+        if self.mode == Mode::Solo {
+            self.diff_stale = true;
+            self.candidate_base = None;
+            self.accepted_sha = None;
+            self.changes.clear();
+            self.audit = None;
+            self.diff_text.clear();
+        }
+        if execute_mission {
+            self.tasks.clear();
+            self.mission_checks.clear();
+            self.checks_omitted = 0;
+            self.audit = None;
+            self.accepted_sha = None;
+            self.candidate_base = None;
+            self.diff_stale = true;
+            self.changes.clear();
+            self.diff_text.clear();
+        }
         self.started = Some(Instant::now());
         self.outcome.clear();
         self.follow();
         self.stop_flag
             .store(false, std::sync::atomic::Ordering::Relaxed);
         if execute_mission {
-            self.effects.push(Effect::RunMission { task, run });
+            self.effects.push(Effect::RunMission { task, run, resume });
         } else {
             self.effects.push(Effect::SendTask {
                 task,
@@ -3074,6 +3508,9 @@ impl App {
         match command {
             Command::View(t) => {
                 self.tab = t;
+                if t == Tab::Changes {
+                    self.diff_stale = true;
+                }
                 self.nav = false;
                 self.sel = None;
             }
@@ -3091,6 +3528,20 @@ impl App {
                 self.effects.push(Effect::SaveUi);
             }
             Command::Export => self.effects.push(Effect::ExportRun),
+            Command::Mcp => self.effects.push(Effect::ShowMcp),
+            Command::Missions => {
+                let request = self.next_id();
+                self.modal = Some(Modal::Picker(Picker {
+                    title: "Resume a persistent Mission".into(),
+                    items: vec![],
+                    filter: Buf::new(),
+                    sel: 0,
+                    target: PickTarget::Mission,
+                    loading: true,
+                    catalog_request: Some(request),
+                }));
+                self.effects.push(Effect::ListMissions { request });
+            }
             Command::Sessions => {
                 let request = self.next_id();
                 self.modal = Some(Modal::Picker(Picker {
@@ -3329,6 +3780,26 @@ impl App {
                     scroll,
                 }),
             },
+            Modal::ConfirmMission { id } => match k.code {
+                KeyCode::Char('y') if !self.running && !self.resume_pending => {
+                    if self.mode != Mode::Mission {
+                        self.set_mode(Mode::Mission);
+                    }
+                    self.tab = Tab::Chat;
+                    self.begin_task(format!("Resume saved Mission {id}"), true, Some(id));
+                    None
+                }
+                KeyCode::Char('n') | KeyCode::Esc => None,
+                _ => Some(Modal::ConfirmMission { id }),
+            },
+            Modal::ConfirmLocalAccess => match k.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.auto.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => None,
+                _ => Some(Modal::ConfirmLocalAccess),
+            },
             Modal::ConfirmTest { name } => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     if let Some((base, key, model)) = self.resolve(&name) {
@@ -3354,30 +3825,78 @@ impl App {
                 title,
                 mut buf,
                 target,
-            } => match k.code {
-                KeyCode::Esc => None,
-                KeyCode::Enter => {
-                    let v = buf.text();
-                    match target {
-                        TextTarget::Workspace => {
-                            self.ui.workspace = if v.is_empty() { None } else { Some(v) };
-                            // new workspace → approvals default back to Ask
-                            self.auto.store(false, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        TextTarget::Acceptance => {
-                            if !v.is_empty() {
-                                self.ui.acceptance.push(v);
+            } => {
+                match k.code {
+                    KeyCode::Esc => None,
+                    KeyCode::Enter => {
+                        let v = buf.text();
+                        match target {
+                            TextTarget::Workspace => {
+                                self.ui.workspace = if v.is_empty() {
+                                    None
+                                } else {
+                                    let path = if let Some(path) = v.strip_prefix("~/") {
+                                        std::env::home_dir().unwrap_or_default().join(path)
+                                    } else {
+                                        PathBuf::from(&v)
+                                    };
+                                    let Some(path) =
+                                        path.canonicalize().ok().filter(|p| p.is_dir())
+                                    else {
+                                        return Some(Modal::Text {
+                                        title: "Folder not found · check the path or clear to reset".into(), buf, target
+                                    });
+                                    };
+                                    Some(path.to_string_lossy().into_owned())
+                                };
+                                // new workspace → approvals default back to Ask
+                                self.auto.store(false, std::sync::atomic::Ordering::Relaxed);
                             }
-                        }
-                        TextTarget::WebKey => {
-                            self.web_key = if v.is_empty() { None } else { Some(v) };
-                            self.status = if !self.keyring_ok {
-                                "no OS keyring — key is session-only".to_string()
-                            } else {
-                                // namespaced slot — see the startup
-                                // loader; the plain "web" slot belongs
-                                // to a profile of that name
-                                match keyring::Entry::new("sui", "svc:web") {
+                            TextTarget::Acceptance(index) => {
+                                let mut checks = self.ui.acceptance.clone();
+                                match index {
+                                    Some(i) if v.trim().is_empty() => {
+                                        checks.remove(i);
+                                    }
+                                    Some(i) => checks[i] = v,
+                                    None if v.trim().is_empty() => return None,
+                                    None => checks.push(v),
+                                }
+                                if let Err(e) = crate::mission::plan::validate_commands(&checks) {
+                                    return Some(Modal::Text {
+                                        title: e.to_string(),
+                                        buf,
+                                        target,
+                                    });
+                                }
+                                self.ui.acceptance = checks;
+                            }
+                            TextTarget::RequestLimit => {
+                                self.ui.mission_requests =
+                                    match v.trim() {
+                                        "" => None,
+                                        text => match text.parse::<usize>() {
+                                            Ok(n @ 1..=10_000) => Some(n),
+                                            _ => return Some(Modal::Text {
+                                                title:
+                                                    "Use 1 to 10000 attempts or leave empty for 500"
+                                                        .into(),
+                                                buf,
+                                                target,
+                                            }),
+                                        },
+                                    };
+                            }
+                            TextTarget::WebKey => {
+                                self.web_key = if v.is_empty() { None } else { Some(v) };
+                                self.status =
+                                    if !self.keyring_ok {
+                                        "no OS keyring — key is session-only".to_string()
+                                    } else {
+                                        // namespaced slot — see the startup
+                                        // loader; the plain "web" slot belongs
+                                        // to a profile of that name
+                                        match keyring::Entry::new("sui", "svc:web") {
                                     Ok(e) => match &self.web_key {
                                         Some(k) => match e.set_password(k) {
                                             Ok(()) => "web key → OS keyring".to_string(),
@@ -3394,61 +3913,69 @@ impl App {
                                         "keyring unavailable — key is session-only".to_string()
                                     }
                                 }
-                            };
-                            self.rebuild_web();
+                                    };
+                                self.rebuild_web();
+                            }
                         }
+                        self.effects.push(Effect::SaveUi);
+                        None
                     }
-                    self.effects.push(Effect::SaveUi);
-                    None
+                    KeyCode::Backspace => {
+                        buf.backspace();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::Delete => {
+                        buf.delete();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::Left => {
+                        buf.left();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::Right => {
+                        buf.right();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::Home => {
+                        buf.home();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::End => {
+                        buf.end();
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        buf.insert(c);
+                        Some(Modal::Text { title, buf, target })
+                    }
+                    _ => Some(Modal::Text { title, buf, target }),
                 }
-                KeyCode::Backspace => {
-                    buf.backspace();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::Delete => {
-                    buf.delete();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::Left => {
-                    buf.left();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::Right => {
-                    buf.right();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::Home => {
-                    buf.home();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::End => {
-                    buf.end();
-                    Some(Modal::Text { title, buf, target })
-                }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    buf.insert(c);
-                    Some(Modal::Text { title, buf, target })
-                }
-                _ => Some(Modal::Text { title, buf, target }),
-            },
+            }
         }
     }
 
     fn provider_key(&mut self, k: KeyEvent, mut f: ProvForm) -> Option<Modal> {
         let n = f.fields().len();
-        let use_stored = !f.transport().is_account()
-            && f.key.text().is_empty()
-            && (f.auth == AuthMode::ApiKey
-                || matches!(f.ptype, ProvType::DeepSeek | ProvType::OpenRouter));
-        let key = use_stored
-            .then(|| {
-                f.editing
-                    .as_deref()
-                    .and_then(|name| self.resolve(name))
-                    .and_then(|(_, key, _)| key)
-            })
-            .flatten()
-            .or_else(|| f.effective_key());
+        let mut keep_key = false;
+        let mut key = None;
+        if k.code == KeyCode::Enter
+            && matches!(f.cur_field(), Field::Test | Field::Model | Field::Save)
+        {
+            if let Err(message) = f.validate(&self.profiles) {
+                f.status = message.into();
+                return Some(Modal::Provider(f));
+            }
+            // Resolve a saved secret only for the original profile and endpoint.
+            keep_key = f.uses_api_key()
+                && f.key.text().is_empty()
+                && f.editing.as_deref() == Some(f.name.text().as_str());
+            if f.cur_field() != Field::Save {
+                key = keep_key
+                    .then(|| self.resolve(&f.name.text()).and_then(|(_, k, _)| k))
+                    .flatten()
+                    .or_else(|| f.effective_key());
+            }
+        }
         match k.code {
             KeyCode::Esc => return None,
             KeyCode::Tab | KeyCode::Down => f.focus = (f.focus + 1) % n,
@@ -3496,49 +4023,35 @@ impl App {
                 Field::Test => {
                     let name = f.name.text();
                     if !name.is_empty() {
-                        self.status = "test sends one small live request".into();
+                        f.status = "Checking the connection…".into();
                         self.effects.push(Effect::Probe {
-                            transport: if f.kind().is_some() {
-                                f.transport()
-                            } else {
-                                config::Transport::from_kind(
-                                    f.editing
-                                        .as_ref()
-                                        .and_then(|name| self.profiles.get(name))
-                                        .and_then(|p| p.kind.as_deref()),
-                                )
-                                .unwrap_or_default()
-                            },
+                            transport: f.transport(),
                             name,
                             base_url: f.endpoint_url(),
                             model: f.model.text(),
-                            key: key.clone(),
+                            key,
                         });
                     }
                 }
                 Field::Save => {
-                    if f.name.text().is_empty() {
-                        f.status = "name required".into();
-                    } else {
-                        let (key_env, key, store) = f.save_inputs();
-                        self.effects.push(Effect::SaveProfile {
-                            name: f.name.text(),
-                            base_url: f.endpoint_url(),
-                            model: f.model.text(),
-                            key_env,
-                            key,
-                            store,
-                            kind: f.kind().or_else(|| {
-                                f.editing
-                                    .as_ref()
-                                    .and_then(|name| self.profiles.get(name))
-                                    .and_then(|p| p.kind.clone())
-                                    .filter(|k| k != "codex-oauth")
-                            }),
-                        });
-                        self.screen = Screen::Main;
-                        return None;
-                    }
+                    let (key_env, key, store) = f.save_inputs();
+                    self.effects.push(Effect::SaveProfile {
+                        name: f.name.text(),
+                        keep_key,
+                        base_url: f.endpoint_url(),
+                        model: f.model.text(),
+                        key_env,
+                        key,
+                        store,
+                        kind: f.kind().or_else(|| {
+                            f.editing
+                                .as_ref()
+                                .and_then(|name| self.profiles.get(name))
+                                .and_then(|p| p.kind.clone())
+                        }),
+                    });
+                    self.screen = Screen::Main;
+                    return None;
                 }
                 Field::Cancel => return None,
                 Field::Model => {
@@ -3614,6 +4127,12 @@ impl App {
             KeyCode::Enter => {
                 let list = p.filtered();
                 let choice = list.get(p.sel).map(|item| item.value.clone()).or_else(|| {
+                    if !matches!(
+                        p.target,
+                        PickTarget::ModelForRole(..) | PickTarget::ProvModel
+                    ) {
+                        return None;
+                    }
                     let t = p.filter.text();
                     if t.is_empty() {
                         None
@@ -3632,6 +4151,7 @@ impl App {
 
     fn pick(&mut self, target: PickTarget, choice: String) -> Option<Modal> {
         match target {
+            PickTarget::Mission => Some(Modal::ConfirmMission { id: choice }),
             PickTarget::Session => {
                 if !self.running && !self.resume_pending {
                     self.resume_pending = true;
@@ -3652,6 +4172,7 @@ impl App {
             PickTarget::Role(r) => {
                 if r == Role::Auditor && choice == "(same as orchestrator)" {
                     self.ui.auditor_profile = None;
+                    self.ui.auditor_model = None;
                     self.effects.push(Effect::SaveUi);
                     self.status = "auditor follows orchestrator".into();
                     return None;
@@ -3659,8 +4180,8 @@ impl App {
                 // profile chosen → fetch its models for a second pick
                 if let Some((base, key, _)) = self.resolve(&choice) {
                     let request = self.next_id();
-                    let prof = choice.clone();
-                    self.set_role_profile(r, choice.clone());
+                    // Selecting the profile is tentative until a model is
+                    // chosen. Esc must leave both role and profile unchanged.
                     self.effects.push(Effect::FetchModels {
                         base_url: base,
                         transport: config::Transport::from_kind(
@@ -3671,46 +4192,31 @@ impl App {
                         request,
                     });
                     return Some(Modal::Picker(Picker {
-                        title: format!("model for {} (Enter on filter text = manual)", r.name()),
+                        title: format!(
+                            "{} · {choice} · Enter to select or type a model ID",
+                            r.name()
+                        ),
                         items: vec![],
                         filter: Buf::new(),
                         sel: 0,
-                        target: PickTarget::ModelForRole(prof),
+                        target: PickTarget::ModelForRole(r, choice),
                         loading: true,
                         catalog_request: Some(request),
                     }));
                 }
                 None
             }
-            PickTarget::ModelForRole(prof) => {
-                // set model inside the stored profile config
-                if let Some(p) = self.profiles.get_mut(&prof) {
-                    p.model = Some(choice.clone());
+            PickTarget::ModelForRole(role, prof) => {
+                if !self.profiles.contains_key(&prof) {
+                    self.status = "Profile is no longer available".into();
+                    return None;
                 }
-                self.status = format!("{prof} → {choice}");
+                let default = self.profiles[&prof].model.as_deref();
+                let model =
+                    (Some(choice.as_str()) != default && !choice.is_empty()).then_some(choice);
+                self.set_role(role, prof, model);
+                self.status = format!("{} model updated", role.name());
                 self.effects.push(Effect::SaveUi);
-                // SaveUi writes only [ui] — the [profiles.*] model would
-                // revert on restart. Persist it on the profile too,
-                // carrying base_url/key_env/api_key through verbatim so
-                // the rewrite can't strip the credential or an inherited
-                // endpoint.
-                if let Some(p) = self.profiles.get(&prof) {
-                    if p.base_url.is_some() || p.kind.is_some() {
-                        self.effects.push(Effect::SaveProfile {
-                            name: prof.clone(),
-                            base_url: p.base_url.clone().unwrap_or_default(),
-                            model: choice.clone(),
-                            key_env: p.key_env.clone(),
-                            key: p.api_key.clone(),
-                            store: if p.api_key.is_some() {
-                                Store::ConfigFile // keeps the inline key
-                            } else {
-                                Store::Keychain // key=None → no keyring write
-                            },
-                            kind: p.kind.clone(),
-                        });
-                    }
-                }
                 None
             }
             PickTarget::NewProvider => {
@@ -3729,13 +4235,18 @@ impl App {
         }
     }
 
-    fn set_role_profile(&mut self, r: Role, name: String) {
-        match r {
-            Role::Solo => self.ui.solo_profile = Some(name),
-            Role::Orchestrator => self.ui.orchestrator_profile = Some(name),
-            Role::Worker => self.ui.worker_profile = Some(name),
-            Role::Auditor => self.ui.auditor_profile = Some(name),
-        }
+    fn set_role(&mut self, role: Role, name: String, model: Option<String>) {
+        let (profile, selected) = match role {
+            Role::Solo => (&mut self.ui.solo_profile, &mut self.ui.solo_model),
+            Role::Orchestrator => (
+                &mut self.ui.orchestrator_profile,
+                &mut self.ui.orchestrator_model,
+            ),
+            Role::Worker => (&mut self.ui.worker_profile, &mut self.ui.worker_model),
+            Role::Auditor => (&mut self.ui.auditor_profile, &mut self.ui.auditor_model),
+        };
+        *profile = Some(name);
+        *selected = model;
     }
 
     /// Called by the loop when a model fetch resolves.
@@ -3752,9 +4263,9 @@ impl App {
             p.catalog_request = None;
             p.loading = false;
             match err {
-                Some(e) => {
+                Some(_) => {
                     p.items = vec![];
-                    p.title = format!("catalog unavailable ({e}) — type model id, Enter to accept");
+                    p.title = "Catalog unavailable · type a model ID and press Enter".into();
                 }
                 None => {
                     p.items = models
@@ -3781,7 +4292,28 @@ impl App {
                         })
                         .collect();
                     if p.items.is_empty() {
-                        p.title = "empty catalog — type model id, Enter to accept".into();
+                        p.title = "No models listed · type a model ID and press Enter".into();
+                    }
+                }
+            }
+        }
+        // A missing remote catalog should still allow selecting the
+        // configured profile default, even when working offline.
+        if let Some(Modal::Picker(p)) = &mut self.modal {
+            if let PickTarget::ModelForRole(_, ref name) = p.target {
+                if let Some(id) = self
+                    .profiles
+                    .get(name)
+                    .and_then(|c| c.model.as_ref())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(item) = p.items.iter_mut().find(|item| item.value == *id) {
+                        item.label.push_str("   (profile default)");
+                    } else {
+                        p.items.push(PickerItem {
+                            value: id.clone(),
+                            label: format!("{id}   (profile default)"),
+                        });
                     }
                 }
             }
@@ -3792,46 +4324,79 @@ impl App {
         match res {
             Ok(p) => {
                 self.status = format!(
-                    "{name}: stream={:?} tools={:?} usage={:?} (model {})",
+                    "{name} · stream={:?} tools={:?} usage={:?} ({})",
                     p.streaming, p.tool_calls, p.usage, p.model
                 );
             }
-            Err(e) => self.status = format!("{name}: probe failed — {e}"),
+            Err(_) => self.status = format!("{name}: check the address, sign-in and model ID."),
+        }
+        if let Some(Modal::Provider(f)) = &mut self.modal {
+            if f.name.text() == name && f.status == "Checking the connection…" {
+                f.status.clone_from(&self.status);
+            }
         }
     }
 
     /// Settings rows (computed each draw so they stay in sync), grouped
     /// under non-selectable Header rows. Navigation skips headers.
     pub fn settings_rows(&self) -> Vec<SettingsRow> {
-        let mut v = vec![SettingsRow::Header("providers")];
+        let mut v = vec![SettingsRow::Header(SettingsPage::Models, "providers")];
         for n in self.profiles.keys() {
             v.push(SettingsRow::EditProfile(n.clone()));
         }
         v.push(SettingsRow::AddProfile);
-        v.push(SettingsRow::Header("roles"));
+        v.push(SettingsRow::Header(SettingsPage::Models, "roles"));
         for r in Role::ALL {
             v.push(SettingsRow::Role(r));
         }
         v.extend([
-            SettingsRow::Header("execution"),
+            SettingsRow::Header(SettingsPage::Mission, "execution"),
             SettingsRow::Mode,
             SettingsRow::Workers,
+            SettingsRow::Persistence,
+        ]);
+        if self.ui.persistent_minutes.is_some() {
+            v.push(SettingsRow::RequestLimit);
+        }
+        v.extend((0..self.ui.acceptance.len()).map(SettingsRow::EditCheck));
+        if self.ui.acceptance.len() < 16 {
+            v.push(SettingsRow::Acceptance);
+        }
+        v.extend([
+            SettingsRow::Header(SettingsPage::Permissions, "local actions"),
             SettingsRow::Auto,
-            SettingsRow::Acceptance,
-            SettingsRow::Export,
-            SettingsRow::Header("appearance"),
+            SettingsRow::Mcp,
+            SettingsRow::Header(SettingsPage::Permissions, "web research"),
+            SettingsRow::WebAccess,
+            SettingsRow::WebKey,
+            SettingsRow::WebTest,
+            SettingsRow::Header(SettingsPage::Appearance, "appearance"),
             SettingsRow::Theme,
             SettingsRow::Motion,
             SettingsRow::Reasoning,
             SettingsRow::Mouse,
-            SettingsRow::Header("web research"),
-            SettingsRow::WebAccess,
-            SettingsRow::WebKey,
-            SettingsRow::WebTest,
-            SettingsRow::Header("workspace"),
+            SettingsRow::Header(SettingsPage::Project, "workspace"),
+            SettingsRow::Export,
             SettingsRow::Workspace,
         ]);
         v
+    }
+
+    pub(super) fn settings_selection(&self, rows: &[SettingsRow]) -> usize {
+        let first = self.settings_sel.min(rows.len() - 1);
+        (first..rows.len())
+            .find(|&i| !rows[i].is_header())
+            .unwrap_or(first)
+    }
+
+    fn open_settings_page(&mut self, page: SettingsPage) {
+        if let Some(index) = self
+            .settings_rows()
+            .iter()
+            .position(|r| r.page() == page && !r.is_header())
+        {
+            self.settings_sel = index;
+        }
     }
 
     /// Move the settings selection, skipping section headers. Saturates
@@ -3842,12 +4407,7 @@ impl App {
         if rows.is_empty() {
             return;
         }
-        // normalize: bounds-check, then step off any header row
-        let mut i = self.settings_sel.min(rows.len() - 1);
-        while i < rows.len() && rows[i].is_header() {
-            i += 1;
-        }
-        let i = i.min(rows.len() - 1);
+        let i = self.settings_selection(&rows);
         let mut j = i as isize;
         loop {
             let k = j + dir;
@@ -3887,7 +4447,21 @@ impl App {
             }
             Some(SettingsRow::EditProfile(name)) => {
                 if let Some(p) = self.profiles.get(&name).cloned() {
-                    let has_key = self.session_keys.contains_key(&name) || p.api_key.is_some();
+                    if config::Transport::from_kind(p.kind.as_deref()).is_err() {
+                        self.status =
+                            "Unsupported connection. Choose Add provider to set up a new one."
+                                .into();
+                        return;
+                    }
+                    if p.kind.as_deref() == Some("chatgpt") {
+                        self.modal=Some(Modal::View {
+                            title: "ChatGPT account".into(),
+                            text: "Manage this sign-in in SUI Desktop. To change the model here, select a role in Models.".into(),
+                            scroll: 0,
+                        });
+                        return;
+                    }
+                    let has_key = self.session_keys.contains_key(&name);
                     let mut f = ProvForm::from_existing(&name, &p, has_key);
                     if !self.keyring_ok {
                         f.store = Store::ConfigFile;
@@ -3915,10 +4489,17 @@ impl App {
                 self.effects.push(Effect::ExportRun);
             }
             Some(SettingsRow::Workers) => {
-                self.ui.worker_count = Some(match self.ui.worker_count {
-                    Some(2) => 1,
-                    _ => 2,
-                });
+                self.ui.worker_count =
+                    Some(self.ui.worker_count.unwrap_or(1) % crate::mission::MAX_WORKERS + 1);
+                self.effects.push(Effect::SaveUi);
+            }
+            Some(SettingsRow::Persistence) => {
+                self.ui.persistent_minutes = match self.ui.persistent_minutes {
+                    None => Some(60),
+                    Some(60) => Some(360),
+                    Some(360) => Some(1440),
+                    _ => None,
+                };
                 self.effects.push(Effect::SaveUi);
             }
             Some(SettingsRow::Theme) => self.command(Command::Theme),
@@ -3931,12 +4512,13 @@ impl App {
                 self.effects.push(Effect::SaveUi);
             }
             Some(SettingsRow::Auto) => {
-                // session-scoped YOLO toggle — flips the flag the live gate
-                // already watches, so Ask→Auto→Ask lands on the very next
-                // tool dispatch without touching the agent or its history
-                let on = !self.auto.load(std::sync::atomic::Ordering::Relaxed);
-                self.auto.store(on, std::sync::atomic::Ordering::Relaxed);
+                // Revocation applies immediately. Enabling unrestricted local
+                // commands requires an explicit choice, never two Returns.
+                if !self.auto.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    self.modal = Some(Modal::ConfirmLocalAccess);
+                }
             }
+            Some(SettingsRow::Mcp) => self.command(Command::Mcp),
             Some(SettingsRow::WebAccess) => {
                 self.web_access = match self.web_access {
                     crate::web::WebAccess::Off => crate::web::WebAccess::Ask,
@@ -3959,19 +4541,83 @@ impl App {
             }
             Some(SettingsRow::Workspace) => {
                 self.modal = Some(Modal::Text {
-                    title: "workspace path".into(),
-                    buf: Buf::from(&self.workspace.to_string_lossy()),
+                    title: "Default folder · clear to use the current folder".into(),
+                    buf: Buf::from(
+                        self.ui
+                            .workspace
+                            .as_deref()
+                            .unwrap_or(&self.workspace.to_string_lossy()),
+                    ),
                     target: TextTarget::Workspace,
+                });
+            }
+            Some(SettingsRow::RequestLimit) => {
+                self.modal = Some(Modal::Text {
+                    title: "Provider attempts across all agents · 1 to 10000".into(),
+                    buf: Buf::from(
+                        &self
+                            .ui
+                            .mission_requests
+                            .unwrap_or(crate::mission::persistence::DEFAULT_REQUESTS)
+                            .to_string(),
+                    ),
+                    target: TextTarget::RequestLimit,
+                });
+            }
+            Some(SettingsRow::EditCheck(index)) => {
+                self.modal = Some(Modal::Text {
+                    title: format!("Check {} · clear to remove", index + 1),
+                    buf: Buf::from(&self.ui.acceptance[index]),
+                    target: TextTarget::Acceptance(Some(index)),
                 });
             }
             Some(SettingsRow::Acceptance) => {
                 self.modal = Some(Modal::Text {
-                    title: "external acceptance command (added to list)".into(),
+                    title: "Add a required command · no secrets".into(),
                     buf: Buf::new(),
-                    target: TextTarget::Acceptance,
+                    target: TextTarget::Acceptance(None),
                 });
             }
-            Some(SettingsRow::Header(_)) | None => {}
+            Some(SettingsRow::Header(..)) | None => {}
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SettingsPage {
+    Models,
+    Mission,
+    Permissions,
+    Appearance,
+    Project,
+}
+
+impl SettingsPage {
+    pub const ALL: [Self; 5] = [
+        Self::Models,
+        Self::Mission,
+        Self::Permissions,
+        Self::Appearance,
+        Self::Project,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Models => "Models",
+            Self::Mission => "Mission",
+            Self::Permissions => "Permissions",
+            Self::Appearance => "Appearance",
+            Self::Project => "Project",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Models => "Providers & roles",
+            Self::Mission => "Limits & tests",
+            Self::Permissions => "Commands, web & MCP",
+            Self::Appearance => "Theme & motion",
+            Self::Project => "Folder & exports",
         }
     }
 }
@@ -3979,18 +4625,22 @@ impl App {
 #[derive(Clone)]
 pub enum SettingsRow {
     /// Section divider — rendered as a header, never selectable.
-    Header(&'static str),
+    Header(SettingsPage, &'static str),
     AddProfile,
     EditProfile(String),
     Role(Role),
     Mode,
     Export,
     Workers,
+    Persistence,
+    RequestLimit,
+    EditCheck(usize),
     Reasoning,
     Theme,
     Motion,
     Mouse,
     Auto,
+    Mcp,
     WebAccess,
     WebKey,
     WebTest,
@@ -4000,33 +4650,112 @@ pub enum SettingsRow {
 
 impl SettingsRow {
     pub fn is_header(&self) -> bool {
-        matches!(self, SettingsRow::Header(_))
+        matches!(self, Self::Header(..))
     }
-    /// One-line explanation of the row — shown as the pane's bottom hint
-    /// when the row is selected.
+
+    pub fn page(&self) -> SettingsPage {
+        match self {
+            Self::Header(page, _) => *page,
+            Self::EditProfile(_) | Self::Role(_) | Self::AddProfile => SettingsPage::Models,
+            Self::Workers
+            | Self::Persistence
+            | Self::RequestLimit
+            | Self::Mode
+            | Self::Acceptance
+            | Self::EditCheck(_) => SettingsPage::Mission,
+            Self::Auto | Self::WebAccess | Self::WebKey | Self::WebTest | Self::Mcp => {
+                SettingsPage::Permissions
+            }
+            Self::Mouse | Self::Motion | Self::Theme | Self::Reasoning => SettingsPage::Appearance,
+            Self::Workspace | Self::Export => SettingsPage::Project,
+        }
+    }
+
     pub fn hint(&self) -> &'static str {
         match self {
-            SettingsRow::Header(_) => "",
-            SettingsRow::AddProfile => {
-                "connect a provider — DeepSeek, OpenRouter, ChatGPT sign-in, or a custom endpoint"
-            }
-            SettingsRow::EditProfile(_) => "Enter to edit — name, model, credentials, test",
-            SettingsRow::Role(_) => "which profile runs this role — Enter to pick",
-            SettingsRow::Mode => "mission = orchestrator→workers→auditor · solo = single agent",
-            SettingsRow::Export => "write a sanitized report of this run to exports/<run>/",
-            SettingsRow::Workers => "parallel task slots in mission mode",
-            SettingsRow::Theme => "slime gel, dark charcoal, or your terminal’s native colors",
-            SettingsRow::Motion => {
-                "full animation, calm (low frame rate), or off — SUI_MOTION overrides"
-            }
-            SettingsRow::Reasoning => "reasoning display — view-only, never sent to the model",
-            SettingsRow::Mouse => "wheel scrolls · click expands · drag copies",
-            SettingsRow::Auto => "skip permission prompts — session only, resets on restart",
-            SettingsRow::WebAccess => "web search/fetch policy — queries leave this machine",
-            SettingsRow::WebKey => "optional Exa key — basic access is rate-limited",
-            SettingsRow::WebTest => "fire one search to verify connectivity",
-            SettingsRow::Workspace => "directory Sui works in — applies on next launch",
-            SettingsRow::Acceptance => "commands a mission runs to validate its own output",
+            Self::Header(..) => "",
+            Self::AddProfile => "Sign in, use an API key or connect to a local model.",
+            Self::EditProfile(_) => "Change the model or sign in. You can also test the connection.",
+            Self::Role(Role::Solo) => "The model you talk to when working directly in a project.",
+            Self::Role(Role::Orchestrator) => "This model plans the work and decides what each worker should do.",
+            Self::Role(Role::Worker) => "Workers make changes and run checks in separate copies of your code.",
+            Self::Role(Role::Auditor) => "This model reviews the combined changes. It can ask for fixes.",
+            Self::Mode => "Solo works in your folder. Mission plans first, then runs workers with /run.",
+            Self::Export => "Save a report of this run, with sensitive fields removed.",
+            Self::Workers => "Up to four tasks at once. More workers can use more requests.",
+            Self::Persistence => "Choose Standard or a time limit of 1, 6 or 24 hours. Stop keeps a checkpoint in Persistent mode.",
+            Self::Theme => "Choose Slime, dark or your terminal’s own colors.",
+            Self::Motion => "Full, calm or off. SUI_MOTION overrides this setting.",
+            Self::Reasoning => "Only changes how reasoning is shown. Model effort stays the same.",
+            Self::Mouse => "Enable clicks and scrolling. Turn off to use terminal text selection.",
+            Self::Auto => "Allow all local commands in Solo until you quit. Mission workers run commands automatically.",
+            Self::Mcp => "Review connected tools. Each server has its own permission rules.",
+            Self::WebAccess => "Search and fetch can send data off this device. Choose off, ask or auto.",
+            Self::WebKey => "An Exa key is optional. Basic search has lower limits.",
+            Self::WebTest => "Send one test search to check connectivity.",
+            Self::Workspace => "Choose a default folder for the next launch.",
+            Self::RequestLimit => "Shared by all agents, including retries. Clear to reset to 500.",
+            Self::EditCheck(_) => "Change this test for all Missions. Clear and save to remove it.",
+            Self::Acceptance => "Run a command before accepting any Mission. Saved across projects.",
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn new_keyring_entries_follow_the_profile_and_server_only() {
+        let mut p = ProfileCfg::default();
+        assert_eq!(saved_slot("main", &p).as_deref(), Some("main"));
+        assert_eq!(saved_slot("svc:web", &p), None);
+        p.keyring = Some(true);
+        let slot = saved_slot("main", &p).unwrap();
+        assert_ne!(slot, "main");
+        assert_eq!(saved_slot(&slot, &ProfileCfg::default()), None);
+        p.model = Some("another-model".into());
+        p.base_url = Some("https://api.openai.com/v1/".into());
+        assert_eq!(saved_slot("main", &p), Some(slot.clone()));
+        assert_ne!(saved_slot("other", &p), Some(slot.clone()));
+        p.base_url = Some("https://other.example/v1".into());
+        assert_ne!(saved_slot("main", &p), Some(slot));
+        p.keyring = Some(false);
+        assert_eq!(saved_slot("main", &p), None);
+        p.keyring = Some(true);
+        p.kind = Some("codex-oauth".into());
+        assert_eq!(saved_slot("main", &p), None);
+    }
+
+    #[test]
+    fn reload_drops_cached_keys_after_server_or_credential_changes() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let home = crate::test_http::AuthHome::new();
+        let mut app = App::with_state(home.path.clone(), Default::default(), Default::default());
+        let mut profiles: BTreeMap<String, ProfileCfg> =
+            ["model", "server", "key", "deleted", "auth"]
+                .into_iter()
+                .map(|n| (n.into(), ProfileCfg::default()))
+                .collect();
+        app.replace_profiles(profiles.clone());
+        for name in profiles.keys() {
+            app.session_keys
+                .insert(name.clone(), "session-value".into());
+        }
+        profiles.get_mut("model").unwrap().model = Some("small".into());
+        profiles.get_mut("server").unwrap().base_url = Some("https://other.example/v1".into());
+        profiles.get_mut("key").unwrap().api_key = Some("replaced".into());
+        profiles.get_mut("auth").unwrap().keyring = Some(false);
+        profiles.remove("deleted");
+        app.replace_profiles(profiles);
+        assert_eq!(app.session_keys.len(), 1);
+        assert_eq!(
+            app.resolve("model").unwrap().1.as_deref(),
+            Some("session-value")
+        );
+        assert_eq!(app.resolve("server").unwrap().1, None);
+        assert_eq!(app.resolve("key").unwrap().1.as_deref(), Some("replaced"));
+        assert!(!app.matches_server("server", "https://api.openai.com/v1"));
+        assert!(app.matches_server("server", "https://other.example/v1/"));
     }
 }

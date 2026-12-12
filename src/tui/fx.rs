@@ -45,7 +45,7 @@ impl Motion {
         }
     }
 
-    fn from_name(s: &str) -> Option<Self> {
+    pub(super) fn from_name(s: &str) -> Option<Self> {
         match s {
             "full" => Some(Self::Full),
             "calm" => Some(Self::Calm),

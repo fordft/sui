@@ -1,8 +1,8 @@
 [package]
 name = "sui"
-version = "0.12.11"
+version = "0.20.0"
 edition = "2021"
-description = "cache-first multi-agent coding harness"
+description = "Coding agent for terminal and desktop with persistent Git worktree missions and MCP tools"
 license = "MIT"
 repository = "https://github.com/fordft/sui"
 homepage = "https://github.com/fordft/sui"
@@ -21,15 +21,17 @@ portable-pty = "0.8"
 ratatui = "0.29"
 regex = "1.13.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "rustls"] }
-rmcp = { version = "3.3.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.4.0", default-features = false, features = ["client", "server", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 rustix = { version = "1", features = ["process"] }
 rustyline = "15"
 serde = { version = "1", features = ["derive"] }
 # Serialized key order is part of the native cache and resume contract.
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10.9"
+sse-stream = "0.2.6"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
+toml_edit = { version = "0.22", features = ["serde"] }
 unicode-segmentation = "1"
 unicode-width = "=0.2.0"
 ignore = "0.4"
@@ -65,6 +67,8 @@ inherits = "release"
 [workspace.metadata.dist]
 cargo-dist-version = "0.33.0"
 ci = ["github"]
+# dist 0.33 otherwise chooses the retired macos-14 runner for Apple Silicon.
+github-custom-runners = { aarch64-apple-darwin = "macos-15" }
 installers = ["shell", "homebrew"]
 # One tap, one formula: brew install fordft/tap/sui-ai (macOS + Linux)
 tap = "fordft/homebrew-tap"

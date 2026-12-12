@@ -15,6 +15,15 @@ use crate::types::Message;
 
 mod evidence;
 
+#[derive(Debug)]
+struct TurnLimit;
+impl std::fmt::Display for TurnLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("max_turns reached; task unfinished")
+    }
+}
+impl std::error::Error for TurnLimit {}
+
 /// Hard limits for a single agent trajectory.
 pub struct Limits {
     pub max_turns: usize,
@@ -100,11 +109,15 @@ impl Disp {
 /// tool execution, no planner. This same loop is the fast path and the
 /// mission-mode worker.
 pub struct Agent {
+    pub(crate) supervisor: Option<Arc<crate::mission::persistence::Supervisor>>,
+    repeat: Option<([u8; 32], usize)>,
     provider: Provider,
     tools: ToolContext,
     gate: Gate,
+    mcp: crate::mcp::Client,
     journal: Journal,
     history: Vec<Message>,
+    request_prefix: context::RequestPrefix,
     latest_task: Option<Message>,
     evidence: evidence::Evidence,
     system: String,
@@ -221,11 +234,15 @@ impl Agent {
         let guidance = crate::charter::project_guidance(&tools.workspace);
         let known = KNOWN_TOOLS.iter().map(|s| s.to_string()).collect();
         Self {
+            supervisor: None,
+            repeat: None,
             provider,
             tools,
             gate,
+            mcp: Default::default(),
             journal,
             history: Vec::new(),
+            request_prefix: Default::default(),
             latest_task: None,
             evidence: Default::default(),
             system,
@@ -296,6 +313,22 @@ impl Agent {
         }
     }
 
+    /// Freeze the user-selected MCP registry before the first request. No
+    /// server contact or dynamic discovery occurs during session setup.
+    pub fn with_mcp(mut self, registry: crate::mcp::Registry) -> Self {
+        if registry.enabled() {
+            for schema in crate::mcp::schemas() {
+                self.add_tool_schema(schema);
+            }
+        }
+        self.mcp = crate::mcp::Client::new(registry);
+        self
+    }
+
+    pub(crate) fn pause_mcp(&mut self, alias: &str, paused: bool) {
+        self.mcp.pause(alias, paused);
+    }
+
     /// Register an extra (intercepted-only) tool schema — e.g. submit_result.
     /// Changes the tool layer fingerprint; call before driving.
     pub fn add_tool_schema(&mut self, schema: Value) {
@@ -322,6 +355,7 @@ impl Agent {
     /// deliberate prefix invalidation.
     pub fn set_system(&mut self, system: String) {
         self.hashes = context::layer_hashes(&self.tool_schemas, &system);
+        self.request_prefix = Default::default();
         self.system = system;
     }
 
@@ -360,6 +394,7 @@ impl Agent {
             Message::User { content: crate::types::UserContent::Text(text) }
             if !text.starts_with("<runtime_observation>") && !text.starts_with("<context_checkpoint>") && !text.starts_with("<conversation_handoff>")
         )).cloned();
+        self.request_prefix = Default::default();
         self.history = msgs;
     }
 
@@ -368,6 +403,7 @@ impl Agent {
             provider: self.provider.resume_fingerprint(),
             system: self.hashes.static_prefix.clone(),
             tools: self.hashes.tool_schema.clone(),
+            mcp: self.mcp.signature(),
             guidance: self
                 .guidance
                 .as_ref()
@@ -439,7 +475,38 @@ impl Agent {
     ) -> Result<()> {
         self.journal.log("turn_start", json!({"run": self.run_id}));
         self.push_user_with_images(user_input, images);
-        let result = self.drive().await;
+        self.drive_turn().await
+    }
+
+    /// Reminder after a prose-only control response. Preserve the real
+    /// assignment for compaction instead of treating this as a new user goal.
+    pub(crate) async fn continue_mission(&mut self, reminder: &str) -> Result<()> {
+        self.journal.log("turn_start", json!({"run": self.run_id}));
+        self.runtime_observation(reminder);
+        self.drive_turn().await
+    }
+
+    async fn drive_turn(&mut self) -> Result<()> {
+        // A persistent Mission can extend an active trajectory past its usual
+        // turn slice. Keep the paired tool history, model state and agent identity.
+        // All slices share the supervisor's request cap and wall clock.
+        let result = loop {
+            let before = self.request_seq;
+            match self.drive().await {
+                Err(e)
+                    if e.is::<TurnLimit>()
+                        && self.supervisor.is_some()
+                        && self.request_seq > before
+                        && !self.stop.load(Ordering::Relaxed) =>
+                {
+                    self.journal.log(
+                        "mission_continue",
+                        json!({"run":self.run_id,"requests":self.request_seq}),
+                    );
+                }
+                other => break other,
+            }
+        };
         self.journal.log("turn_end", json!({"run": self.run_id,
             "outcome": if result.is_err() { "error" } else if self.stop.load(Ordering::Relaxed) { "stopped" } else { "returned" }}));
         result
@@ -566,8 +633,10 @@ impl Agent {
             let t_asm = Instant::now();
             let mut req = context::compile(&self.history, &self.system, self.guidance.as_deref());
             // The schema layer also consumes context capacity; never treat it as free.
-            let schema_tokens = serde_json::to_vec(&self.tool_schemas)?.len() / 4;
-            let before_tokens = context::estimate_tokens(&req) + schema_tokens;
+            let schema_tokens = self.hashes.schema_tokens;
+            let (tokens, mut request_fp) = self.request_prefix.measure(&req);
+            let before_tokens = tokens + schema_tokens;
+            let mut est_tokens = before_tokens;
             let compacting = self.limits.compact_context
                 && self
                     .history
@@ -581,6 +650,9 @@ impl Agent {
                 req = req.append(Message::User {
                     content: COMPACTION_REQUEST.into(),
                 });
+                let (tokens, fp) = self.request_prefix.measure(&req);
+                est_tokens = tokens + schema_tokens;
+                request_fp = fp;
                 self.emit(UiEvent::Phase {
                     run: self.run_id,
                     agent: self.ident.agent_id.clone(),
@@ -588,8 +660,6 @@ impl Agent {
                 });
             }
             let assembly_ms = t_asm.elapsed().as_millis();
-            let est_tokens = context::estimate_tokens(&req) + schema_tokens;
-            let request_fp = context::request_fingerprint(&req);
             if est_tokens + self.limits.context_reserve > self.limits.context_budget {
                 if !self.quiet {
                     eprintln!(
@@ -616,6 +686,9 @@ impl Agent {
             let (outcome, req_id) = loop {
                 if self.stop.load(Ordering::Relaxed) {
                     return Ok(());
+                }
+                if let Some(supervisor) = &self.supervisor {
+                    supervisor.reserve()?;
                 }
                 let req_id = self.request_seq;
                 self.request_seq += 1;
@@ -903,6 +976,7 @@ impl Agent {
             let batch_ok = valid_completion && plans.iter().all(|p| p.is_ok());
 
             let mut images = Vec::new();
+            let mut batch = self.supervisor.as_ref().map(|_| sha2::Sha256::default());
             for (i, (call, plan)) in outcome.tool_calls.iter().zip(plans.iter()).enumerate() {
                 let name = call.function.name.as_str();
                 static NULL: Value = Value::Null;
@@ -948,6 +1022,11 @@ impl Agent {
                     Disp::new(r, crate::events::ToolStatus::Intercepted)
                 } else if name == "view_image" && !self.provider.image_input() {
                     Disp::new("status: error\nerror: this profile has no declared image input; choose an image-capable model and set image_input = true in trusted provider/profile config".into(), crate::events::ToolStatus::Error)
+                } else if let Some(d) = self
+                    .mcp_gate(name, plan.as_ref().expect("validated arguments"))
+                    .await
+                {
+                    d
                 } else if let Some(d) = self.ui_gate(name, &summary).await {
                     d
                 } else if let Some(d) = self.web_gate(name, &summary).await {
@@ -1042,6 +1121,15 @@ impl Agent {
                     };
                     let mut r = if name == "session_info" {
                         self.session_info(args)
+                    } else if crate::mcp::is_tool(name) {
+                        self.mcp
+                            .execute(
+                                &self.tools.workspace,
+                                name,
+                                args,
+                                cancel_wait(self.cancel.clone(), self.stop.clone()),
+                            )
+                            .await
                     } else {
                         match tools::execute(
                             &self.tools,
@@ -1116,6 +1204,29 @@ impl Agent {
                     "result": disp.text,
                 });
                 self.evidence.observe("tool", &tool_event);
+                // Repeated successful side effects or visual observations
+                // can make progress despite identical text. Only compare
+                // read-only calls and failed or denied operations.
+                if disp.image.is_some()
+                    || (disp.status.ok()
+                        && !matches!(
+                            name,
+                            "inventory"
+                                | "read_file"
+                                | "code_context"
+                                | "code_intel"
+                                | "read_tool_output"
+                                | "mcp_list"
+                                | "mcp_tools"
+                                | "skill"
+                        ))
+                {
+                    batch = None;
+                }
+                if let Some(hash) = &mut batch {
+                    use sha2::Digest;
+                    hash.update(serde_json::to_vec(&self.evidence.last())?);
+                }
                 self.journal.log("tool", tool_event);
                 if let Some(image) = disp.image {
                     self.journal.log(
@@ -1186,12 +1297,39 @@ impl Agent {
             }
             // All tool-call responses precede observations, including sibling calls.
             self.append_images(&mut images);
+            if let Some(hash) = batch {
+                use sha2::Digest;
+                let fingerprint = hash.finalize().into();
+                let count = match self.repeat {
+                    Some((prior, n)) if prior == fingerprint => n + 1,
+                    _ => 1,
+                };
+                self.repeat = Some((fingerprint, count));
+                if count == 3 {
+                    self.runtime_observation("The same tool batch returned identical results three times. Change approach, use different evidence, or report the blocker. Repeating it twice more ends this attempt.");
+                    self.emit(UiEvent::Phase {
+                        run: self.run_id,
+                        agent: self.ident.agent_id.clone(),
+                        text: "Repeated results · asking for another approach".into(),
+                    });
+                } else if count >= 5 {
+                    self.journal.log(
+                        "mission_stalled",
+                        json!({"request_id":req_id,"repetitions":count}),
+                    );
+                    return Err(anyhow!("no progress after five identical tool batches"));
+                }
+            } else {
+                self.repeat = None;
+            }
         }
-        if !self.quiet {
-            eprintln!("· max_turns reached; stopping");
+        if self.supervisor.is_none() {
+            if !self.quiet {
+                eprintln!("· max_turns reached; stopping");
+            }
+            self.runtime_observation("The iteration limit was reached before task completion. Recorded tool activity remains available; the task is unfinished.");
         }
-        self.runtime_observation("The iteration limit was reached before task completion. Recorded tool activity remains available; the task is unfinished.");
-        Err(anyhow!("max_turns reached; task unfinished"))
+        Err(TurnLimit.into())
     }
 
     fn commit_compaction(
@@ -1242,6 +1380,7 @@ impl Agent {
         }
         // Explicit epoch transition: the append-only evidence journal retains
         // the old trajectory; only the active request projection is replaced.
+        self.request_prefix = Default::default();
         self.history = candidate;
         self.context_epoch = epoch;
         Ok(())
@@ -1422,6 +1561,42 @@ impl Agent {
     /// auto-approve. Some(Disp) = terminal result; None = proceed to exec.
     /// Ask uses an independent gate; its session grant belongs to this
     /// agent and never authorizes local tools. YOLO cannot bypass Ask.
+    async fn mcp_gate(&mut self, name: &str, args: &Value) -> Option<Disp> {
+        use crate::events::{GateChoice, ToolStatus};
+        use crate::mcp::Decision;
+        if !crate::mcp::is_tool(name) {
+            return None;
+        }
+        match self.mcp.decision(name, args) {
+            Ok(Decision::Allowed) => None,
+            Err(e) => Some(Disp::new(
+                format!("status: denied\nerror: {e}"),
+                ToolStatus::Denied,
+            )),
+            Ok(Decision::Ask { summary, key }) => {
+                match self
+                    .gate
+                    .decide_surface(&summary, &self.ident.agent_id, self.run_id)
+                    .await
+                {
+                    _ if self.stop.load(Ordering::Relaxed) => Some(Disp::new(
+                        "status: cancelled\nerror: interrupted by user".into(),
+                        ToolStatus::Cancelled,
+                    )),
+                    GateChoice::Deny => Some(Disp::new(
+                        "status: denied\nerror: MCP operation requires independent approval".into(),
+                        ToolStatus::Denied,
+                    )),
+                    GateChoice::Once => None,
+                    GateChoice::Session => {
+                        self.mcp.grant(key);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     async fn web_gate(&mut self, name: &str, summary: &str) -> Option<Disp> {
         if !is_web(name) {
             return None;
@@ -1540,6 +1715,12 @@ fn summarize(name: &str, args: &str, v: &Value) -> String {
         "web_search" => format!("web search: {}", v["query"].as_str().unwrap_or("")),
         "web_fetch" => format!("web fetch: {}", v["url"].as_str().unwrap_or("")),
         "browser" | "terminal" => format!("{name}: {}", v["action"].as_str().unwrap_or("")),
+        "mcp_list" => "MCP · configured servers".into(),
+        "mcp_tools" | "mcp_call" => format!(
+            "MCP · {} · {}",
+            crate::provider::truncate(v["server"].as_str().unwrap_or("?"), 128),
+            crate::provider::truncate(v["tool"].as_str().unwrap_or("list tools"), 128)
+        ),
         "view_image" => format!("view image {}", v["path"].as_str().unwrap_or("")),
         "skill" => format!("lens: {}", v["name"].as_str().unwrap_or("")),
         "inventory" => format!(

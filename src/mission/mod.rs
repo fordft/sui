@@ -5,8 +5,12 @@
 //! (plans, verdicts); the runtime owns scheduling, transitions, budgets.
 //! Nothing model-driven manages the process.
 
+pub mod background;
 pub mod chat;
+pub mod persistence;
 pub mod plan;
+use persistence::Supervisor;
+pub use persistence::{Budget, Options, MAX_WORKERS};
 pub mod prompts;
 pub mod review;
 pub mod worktree;
@@ -34,6 +38,7 @@ enum S {
     Dispatching,
     Integrating,
     Auditing,
+    Reviewing,
     Repairing,
     Accepted,
     Failed,
@@ -57,7 +62,8 @@ pub struct MissionCfg {
     /// Auditor plane — None = the control profile.
     pub auditor: Option<Profile>,
     pub objective: String,
-    /// 1..=2. Concurrency only activates on a 2-task independent wave.
+    pub options: Options,
+    /// Bounded concurrency across each dependency wave.
     pub max_workers: usize,
     pub session: String,
     pub keep_worktrees: bool,
@@ -92,6 +98,8 @@ pub struct UsageAgg {
     pub cache_read_known: u64,
     pub cache_write_known: u64,
     pub output_known: u64,
+    priced: u64,
+    estimated_cost: f64,
 }
 
 impl UsageAgg {
@@ -120,6 +128,29 @@ impl UsageAgg {
         self.output += output.unwrap_or(0);
     }
 
+    /// Price each attempt with the profile that made it. A separately
+    /// configured auditor shares the control counters, but not its rates.
+    pub fn add_priced(&mut self, usage: &Value, profile: &Profile) {
+        self.add_journal(usage);
+        if let Some(price) = profile
+            .pricing
+            .as_ref()
+            .and_then(|rates| rates.estimate(&serde_json::from_value(usage.clone()).ok()?))
+        {
+            self.priced += 1;
+            self.estimated_cost += price;
+        }
+    }
+
+    pub fn total_cost(&self, other: &Self) -> Option<f64> {
+        let total = self.estimated_cost + other.estimated_cost;
+        (self.requests + other.requests > 0
+            && self.priced == self.requests
+            && other.priced == other.requests
+            && total.is_finite())
+        .then_some(total)
+    }
+
     /// Fold a journal `request` event's `data.usage` object.
     pub fn add_journal(&mut self, u: &serde_json::Value) {
         self.add(
@@ -141,6 +172,8 @@ pub struct MissionReport {
     /// Commit sha of the accepted integration candidate — durable even
     /// after worktree cleanup; audit + gate records bind to this.
     pub accepted_sha: Option<String>,
+    /// Executed operator checks for the most recent candidate.
+    pub operator_checks: Vec<Value>,
     pub control_usage: UsageAgg,
     pub worker_usage: UsageAgg,
     pub elapsed_ms: u128,
@@ -169,11 +202,12 @@ fn mk_agent(
     req_timeout: Duration,
     budget: usize,
     reserve: usize,
-    al: &crate::config::AgentLimits,
+    rt: &MissionRt,
 ) -> Result<Agent> {
     // [agent] bash timeouts resolve against the source repo, not the
     // worktree — sui.toml precedence still applies via cfg.repo. Parsed
     // once per mission in MissionRt, not per spawn.
+    let al = &rt.limits;
     let mut a = Agent::new(
         Provider::from_profile(prof),
         ToolContext {
@@ -187,7 +221,7 @@ fn mk_agent(
             code_context: Default::default(),
             tool_outputs: Default::default(),
         },
-        Gate::new(true), // worktrees are disposable; bounds still apply
+        Gate::new(true).unattended(rt.supervisor.is_some()), // worktrees are disposable; bounds still apply
         journal,
         Limits {
             max_turns,
@@ -207,7 +241,9 @@ fn mk_agent(
                 .as_ref()
                 .map(|k| context::sha256_hex(k.as_bytes())),
         },
-    );
+    )
+    .with_mcp(rt.mcp.clone());
+    a.supervisor = rt.supervisor.clone();
     a.set_quiet(true);
     a.set_system(system.to_string());
     a.set_run_id(cfg.run);
@@ -224,7 +260,9 @@ fn mk_agent(
 
 /// Native runtime settings resolved once per mission.
 struct MissionRt {
+    mcp: crate::mcp::Registry,
     limits: crate::config::AgentLimits,
+    supervisor: Option<Arc<Supervisor>>,
 }
 
 /// Run the native worker inside its task worktree. Ownership and
@@ -247,11 +285,13 @@ async fn drive_task(
         agent_id,
         "worker",
         &cfg.session,
-        c.max_turns.unwrap_or(cfg.worker_max_turns),
+        c.max_turns
+            .unwrap_or(cfg.worker_max_turns)
+            .min(cfg.worker_max_turns),
         cfg.request_timeout,
         cfg.context_budget,
         cfg.context_reserve,
-        &rt.limits,
+        rt,
     )?;
     tokio::time::timeout(cfg.task_timeout, agent.run_turn(&prompt))
         .await
@@ -273,9 +313,21 @@ async fn run_control(
     check: PayloadCheck,
 ) -> Result<Cap> {
     let (mut a, cap) = control_agent(cfg, rt, prof, workspace, agent_id, check)?;
-    tokio::time::timeout(cfg.task_timeout, a.run_turn(&prompt))
-        .await
-        .context("control deadline")??;
+    tokio::time::timeout(cfg.task_timeout, async {
+        a.run_turn(&prompt).await?;
+        // Prose alone never proves a plan, an audit or an escalation.
+        // Permit two reminders, but honor the existing hard rejection cap.
+        if rt.supervisor.is_some() {
+            for _ in 0..2 {
+                {
+                    let c = cap.lock().unwrap();
+                    if c.payload.is_some() || c.rejects >= 2 { break; }
+                }
+                a.continue_mission("This Mission is still open. Continue your assigned control role and call submit_result with the required structured payload.").await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }).await.context("control deadline")??;
     let c = cap.lock().unwrap();
     Ok(Cap {
         payload: c.payload.clone(),
@@ -308,7 +360,7 @@ fn control_agent(
         cfg.request_timeout,
         cfg.context_budget,
         cfg.context_reserve,
-        &rt.limits,
+        rt,
     )?;
     a.add_tool_schema(prompts::submit_result_schema());
     let cap = Arc::new(Mutex::new(Cap {
@@ -359,6 +411,7 @@ fn capsule(kind: &str, evidence: &str) -> String {
     format!("kind={kind}\n{ev}")
 }
 
+#[derive(Debug)]
 pub struct TaskOut {
     pub ok: bool,
     pub branch: String,
@@ -415,36 +468,39 @@ async fn base_for(
     }
 }
 
-/// Worker lifecycle: worktree → agent run → commit → ownership →
-/// acceptance gates. Never panics on task failure — returns evidence.
-/// The native loop implements the task inside its isolated worktree;
-/// the gates are not.
+/// Every dispatch starts on the frozen tip for its dependency wave. A
+/// resumed worker must pass the same ownership and command gates again.
 async fn spawn_task(
     cfg: &MissionCfg,
     rt: &MissionRt,
     c: &TaskContract,
-    base: &str,
-    integ_branch: &str,
+    task_base: &str,
+    restored: Option<&persistence::Finished>,
 ) -> Result<TaskOut> {
-    let wt_dir = worktree::worktrees_dir(&cfg.run_dir);
-    let wt = wt_dir.join(&c.id);
-    let branch = format!("sui-task-{}-{}", cfg.session, c.id);
-    // idempotent: a re-dispatch reuses the path
-    worktree::remove(&cfg.repo, &wt).await;
-    let _ = std::fs::remove_dir_all(&wt);
-    let task_base = base_for(cfg, c, base, integ_branch).await?;
-    worktree::add(&cfg.repo, &wt, &branch, &task_base).await?;
-    drive_task(
-        cfg,
-        rt,
-        c,
-        &wt,
-        prompts::worker_task(c, &wt.to_string_lossy()),
-        &format!("w-{}", c.id),
-        &format!("w-{}", c.id),
-    )
-    .await?;
-    finish_task(cfg, &wt, &branch, c, &task_base).await
+    let wt = worktree::worktrees_dir(&cfg.run_dir).join(&c.id);
+    let mut branch = format!("sui-task-{}-{}", cfg.session, c.id);
+    if wt.exists() {
+        // Keep prior commits reachable for checkpoints and review.
+        branch.push_str(&format!("-retry-{:016x}", rand::random::<u64>()));
+        worktree::remove(&cfg.repo, &wt).await;
+        anyhow::ensure!(!wt.exists(), "could not detach previous worker");
+    }
+    worktree::add(&cfg.repo, &wt, &branch, task_base).await?;
+    if let Some(finished) = restored {
+        worktree::restore_tree(&wt, &finished.base, &finished.sha, task_base).await?;
+    } else {
+        drive_task(
+            cfg,
+            rt,
+            c,
+            &wt,
+            prompts::worker_task(c, &wt.to_string_lossy()),
+            &format!("w-{}", c.id),
+            &format!("w-{}", c.id),
+        )
+        .await?;
+    }
+    finish_task(cfg, &wt, &branch, c, task_base).await
 }
 
 /// Deterministic worker-candidate gates: ownership check against the
@@ -465,6 +521,7 @@ async fn finish_task(
         task_base: base.to_string(),
         gates: vec![],
     };
+    worktree::verify_worker_history(wt, base, &c.owned_paths).await?;
     let changed = worktree::changed_files(wt, base).await?;
     out.changed = changed.clone();
     if changed.is_empty() {
@@ -503,6 +560,13 @@ async fn finish_task(
         return Ok(out);
     }
     out.sha = worktree::commit_all(wt, &format!("task {} [{}]", c.id, cfg.session)).await?;
+    // Hooks can change the index during commit. Re-read the actual diff.
+    worktree::verify_worker_history(wt, base, &c.owned_paths).await?;
+    anyhow::ensure!(
+        worktree::changed_files(wt, base).await? == changed,
+        "committed paths differ from the validated worker diff"
+    );
+    worktree::verify_tip(wt, &out.sha).await?;
     for cmd in &c.acceptance {
         let r = spawn_bounded(
             wt,
@@ -525,6 +589,7 @@ async fn finish_task(
             return Ok(out);
         }
     }
+    worktree::verify_tip(wt, &out.sha).await?;
     out.ok = true;
     Ok(out)
 }
@@ -572,6 +637,7 @@ async fn escalate(
     let shape_check = {
         let orig_id = orig_id.clone();
         let plan = plan.clone();
+        let original = c.clone();
         move |newc: &TaskContract| -> Result<()> {
             if newc.id != orig_id {
                 bail!(
@@ -579,6 +645,12 @@ async fn escalate(
                     newc.id
                 );
             }
+            anyhow::ensure!(
+                newc.owned_paths == original.owned_paths
+                    && newc.depends_on == original.depends_on
+                    && newc.acceptance == original.acceptance,
+                "retry must keep ownership, dependencies and acceptance checks"
+            );
             let mut p2 = plan.clone();
             for t in &mut p2.tasks {
                 if t.id == orig_id {
@@ -658,113 +730,170 @@ async fn escalate_and_respawn(
     let Some(newc) = escalate(cfg, rt, plan, contract, out, *escalations_left).await? else {
         return Ok(Esc::Aborted);
     };
-    match spawn_task(cfg, rt, &newc, base, integ_branch)
+    let start = base_for(cfg, &newc, base, integ_branch).await?;
+    match spawn_task(cfg, rt, &newc, &start, None)
         .await
         .map_err(|e| e.to_string())
     {
-        Ok(o) if o.ok => {
-            report.tasks.push(json!({
-                "id": newc.id, "status": "ok_after_escalation",
-                "sha": o.sha, "changed": o.changed }));
-            if let Some(tx) = &cfg.events {
-                let _ = tx.send(crate::events::UiEvent::TaskRows(json!(report.tasks)));
-            }
-            Ok(Esc::Recovered(o))
-        }
+        Ok(o) if o.ok => Ok(Esc::Recovered(o)),
         _ => Ok(Esc::StillFailing),
     }
 }
 
-/// Merge all task branches into integration, run integration checks.
-/// Run each integration check once on the integrated worktree:
-/// journal a gate record per command, bail on the first failure, and
-/// return the auditor-formatted lines so later stages reuse the same
-/// results instead of re-running identical commands on identical state.
-async fn run_integration_checks(
-    integ_wt: &Path,
+/// A failed check is a hard failure, even if the auditor would vote PASS.
+/// Each success refers to this exact candidate. An identical command on
+/// another worker or a different merged revision always runs afresh.
+async fn merged_checks(
+    cfg: &MissionCfg,
     plan: &MissionPlan,
+    wt: &Path,
+    sha: &str,
     journal: &mut Journal,
-) -> Result<Vec<String>> {
-    let mut lines = Vec::new();
-    for cmd in &plan.integration_checks {
-        let r = spawn_bounded(
-            integ_wt,
+    operator_checks: &mut Vec<Value>,
+) -> Result<String> {
+    operator_checks.clear();
+    let mut summary = String::new();
+    let checks = plan
+        .integration_checks
+        .iter()
+        .map(|c| ("integration", "integration", c))
+        .chain(plan.tasks.iter().flat_map(|t| {
+            t.acceptance
+                .iter()
+                .map(move |c| ("merged-acceptance", t.id.as_str(), c))
+        }))
+        .chain(
+            cfg.options
+                .acceptance
+                .iter()
+                .map(|c| ("operator", "operator", c)),
+        )
+        .collect::<Vec<_>>();
+    let mut verification = None;
+    for (kind, label, cmd) in checks {
+        // Never stage a replacement test file on the delivery branch.
+        let wt = if kind == "operator" && !cfg.options.trusted_paths.is_empty() {
+            if verification.is_none() {
+                let path = worktree::worktrees_dir(&cfg.run_dir)
+                    .join(format!("verified-{:016x}", rand::random::<u64>()));
+                worktree::verification_tree(
+                    &cfg.repo,
+                    &path,
+                    sha,
+                    &plan.base_commit,
+                    &cfg.options.trusted_paths,
+                )
+                .await?;
+                verification = Some(path);
+            }
+            verification.as_deref().unwrap()
+        } else {
+            wt
+        };
+        let t0 = Instant::now();
+        let proc = spawn_bounded(
+            wt,
             cmd,
             Duration::from_secs(120),
             Duration::from_secs(300),
             std::future::pending(),
             None,
         )
-        .await?;
-        journal.log("gate", gate_rec("integration", cmd, integ_wt, &r));
-        lines.push(format!("integration [{cmd}]: exit {:?}\n", r.code));
-        if r.code != Some(0) {
+        .await;
+        let mut record = match &proc {
+            Ok(o) => gate_rec(kind, cmd, wt, o),
+            Err(e) => json!({"kind":kind,"cmd":cmd,"ok":false,"error":e.to_string()}),
+        };
+        record["sha"] = json!(sha);
+        record["elapsed_ms"] = json!(t0.elapsed().as_millis());
+        if kind == "operator" {
+            operator_checks.push(json!({"cmd":cmd,"ok":record["ok"], "sha":sha}));
+        }
+        journal.log("gate", record.clone());
+        if let Some(tx) = &cfg.events {
+            let _ = tx.send(crate::events::UiEvent::MissionCheck {
+                run: cfg.run,
+                kind: kind.to_string(),
+                command: cmd.clone(),
+                ok: record["ok"] == true,
+                elapsed_ms: t0.elapsed().as_millis(),
+            });
+        }
+        let result = proc?;
+        if result.code != Some(0) {
             bail!(
-                "integration check failed: {cmd}\nexit: {:?}\nstdout:\n{}\nstderr:\n{}",
-                r.code,
-                r.stdout,
-                r.stderr
+                "{label} check failed: {cmd}\nexit: {:?}\nstdout:\n{}\nstderr:\n{}",
+                result.code,
+                result.stdout,
+                result.stderr
             );
         }
+        summary.push_str(&format!("{label} [{cmd}]: exit 0\n"));
     }
-    Ok(lines)
+    Ok(summary)
 }
 
-async fn integrate_all(
-    integ_wt: &Path,
-    branches: &[String],
+fn progress(
+    cfg: &MissionCfg,
     plan: &MissionPlan,
-    journal: &mut Journal,
-) -> Result<Vec<String>> {
-    for b in branches {
-        worktree::merge(integ_wt, b).await?;
+    report: &MissionReport,
+    active: &[usize],
+    status: &str,
+) {
+    if let Some(tx) = &cfg.events {
+        let rows = plan.tasks.iter().enumerate().map(|(i,c)| {
+            let result = report.tasks.iter().find(|r|r["id"] == c.id);
+            json!({"id":c.id, "owned_paths":c.owned_paths, "objective":c.objective,
+                "status": if active.contains(&i) {status} else {result.and_then(|r|r["status"].as_str()).unwrap_or("queued")},
+                "sha":result.map(|r| &r["sha"])})
+        }).collect::<Vec<_>>();
+        let _ = tx.send(crate::events::UiEvent::TaskRows(json!(rows)));
     }
-    run_integration_checks(integ_wt, plan, journal).await
 }
 
-/// Re-run every gate on the integrated candidate; the auditor sees
-/// trusted results, not model claims. Task acceptance commands run
-/// here because the merged tree differs from each task's worktree;
-/// integration checks come pre-run — they already executed on this
-/// exact state and re-running would duplicate the most expensive
-/// commands in the system verbatim.
-async fn gate_summary(
-    plan: &MissionPlan,
-    integ_wt: &Path,
-    integ_lines: &[String],
-    journal: &mut Journal,
-) -> String {
-    let mut s = String::new();
-    for t in &plan.tasks {
-        for cmd in &t.acceptance {
-            let r = spawn_bounded(
-                integ_wt,
-                cmd,
-                Duration::from_secs(120),
-                Duration::from_secs(300),
-                std::future::pending(),
-                None,
-            )
-            .await;
-            match r {
-                Ok(o) => {
-                    // these re-runs ARE the merged-tree gate evidence —
-                    // journal them like every other gate record or the
-                    // audit report has no proof they happened
-                    journal.log("gate", gate_rec("merged-acceptance", cmd, integ_wt, &o));
-                    s.push_str(&format!("{} [{}]: exit {:?}\n", t.id, cmd, o.code))
-                }
-                Err(e) => s.push_str(&format!("{} [{cmd}]: error {e:#}\n", t.id)),
-            }
-        }
-    }
-    for l in integ_lines {
-        s.push_str(l);
-    }
-    s
+fn record_task(journal: &mut Journal, id: &str, out: &TaskOut) {
+    journal.log(
+        "task_result",
+        json!({"id":id,"ok":out.ok,"branch":out.branch,"sha":out.sha,
+        "changed":out.changed,"task_base":out.task_base,"capsule":out.capsule,"gates":out.gates}),
+    );
+}
+
+fn validate_audit(payload: &Value) -> Result<()> {
+    let verdict = payload["verdict"].as_str().context("verdict required")?;
+    anyhow::ensure!(
+        matches!(verdict, "PASS" | "FAIL"),
+        "verdict must be PASS or FAIL"
+    );
+    let findings = payload["findings"]
+        .as_array()
+        .context("findings array required")?;
+    let fixes = payload["required_fixes"]
+        .as_array()
+        .context("required_fixes array required")?;
+    anyhow::ensure!(
+        findings.iter().all(
+            |f| matches!(f["severity"].as_str(), Some("blocker" | "minor"))
+                && f["detail"].as_str().is_some_and(|s| !s.trim().is_empty())
+        ) && fixes
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+        "provide findings with severity and detail, and required fixes as strings"
+    );
+    let blocker = findings.iter().any(|f| f["severity"] == "blocker");
+    anyhow::ensure!(
+        if verdict == "PASS" {
+            fixes.is_empty() && !blocker
+        } else {
+            !fixes.is_empty()
+        },
+        "PASS requires no blockers or required fixes. FAIL must name a concrete fix"
+    );
+    Ok(())
 }
 
 /// One auditor session over the integrated candidate.
+#[allow(clippy::too_many_arguments)]
 async fn audit_once(
     cfg: &MissionCfg,
     rt: &MissionRt,
@@ -773,19 +902,26 @@ async fn audit_once(
     diff: &str,
     gates: &str,
     risks: &str,
+    final_review: bool,
 ) -> Result<(String, Value)> {
-    let check: PayloadCheck = Arc::new(|p| match p["verdict"].as_str() {
-        Some("PASS") | Some("FAIL") => Ok(()),
-        _ => bail!("verdict must be PASS or FAIL"),
-    });
-    let auditor = cfg.auditor.as_ref().unwrap_or(&cfg.control);
+    let check: PayloadCheck = Arc::new(validate_audit);
+    let mut prompt = prompts::audit_task(plan, diff, gates, risks);
+    if final_review {
+        prompt.push_str("\nFINAL REVIEW. Compare the changes with the original request below, including constraints the plan may have missed. Look for a concrete counterexample or an unverified user journey. Inspect source and run additional checks where useful. Request changes for material gaps within scope. A preference or arbitrary extra work is not a blocker.\nORIGINAL REQUEST:\n");
+        prompt.push_str(&cfg.objective);
+    }
+    let auditor = if final_review {
+        &cfg.control
+    } else {
+        cfg.auditor.as_ref().unwrap_or(&cfg.control)
+    };
     let c = run_control(
         cfg,
         rt,
         auditor,
-        "auditor",
+        if final_review { "reviewer" } else { "auditor" },
         integ_wt,
-        prompts::audit_task(plan, diff, gates, risks),
+        prompt,
         check,
     )
     .await?;
@@ -801,11 +937,11 @@ async fn audit_once(
     Ok((p["verdict"].as_str().unwrap_or("FAIL").to_string(), p))
 }
 
-pub async fn run(cfg: MissionCfg) -> Result<MissionReport> {
+pub async fn run(mut cfg: MissionCfg) -> Result<MissionReport> {
     // Invariant: RunDone reaches event consumers on EVERY exit path —
     // setup errors, body errors, cancellation, success. The TUI's
     // running flag and any future consumer hang without it.
-    let res = run_inner(&cfg).await;
+    let res = run_inner(&mut cfg).await;
     if let Err(e) = &res {
         if let Some(tx) = &cfg.events {
             let _ = tx.send(crate::events::UiEvent::Error {
@@ -823,13 +959,44 @@ pub async fn run(cfg: MissionCfg) -> Result<MissionReport> {
     res
 }
 
-async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
-    crate::config::validate_native_config(None, &cfg.repo)?;
+async fn run_inner(cfg: &mut MissionCfg) -> Result<MissionReport> {
+    anyhow::ensure!(
+        (1..=MAX_WORKERS).contains(&cfg.max_workers),
+        "choose 1–{MAX_WORKERS} workers"
+    );
     let t0 = Instant::now();
+    crate::config::validate_native_config(cfg.options.config_path.as_deref(), &cfg.repo)?;
+    let mcp = match cfg.options.mcp.clone() {
+        Some(registry) => registry,
+        None => crate::mcp::Registry::load(cfg.options.config_path.as_deref())?,
+    };
+    plan::validate_commands(&cfg.options.acceptance)?;
+    plan::validate_trusted(&cfg.options.trusted_paths)?;
+    if !cfg.options.trusted_paths.is_empty() {
+        anyhow::ensure!(
+            !cfg.options.acceptance.is_empty(),
+            "trusted paths require an operator check"
+        );
+        worktree::verify_trusted(
+            &cfg.repo,
+            &worktree::preflight(&cfg.repo).await?,
+            &cfg.options.trusted_paths,
+        )
+        .await?;
+    }
+    let supervisor = Supervisor::start(cfg).await?;
+    let deadline = cfg
+        .options
+        .persistent
+        .map(|b| tokio::time::Instant::from_std(t0 + Duration::from_secs(b.seconds)));
     let mut journal = Journal::open_named(&cfg.run_dir, "mission")?;
     std::fs::create_dir_all(worktree::worktrees_dir(&cfg.run_dir))?;
     journal.log(crate::journal::ev::SESSION, json!({
         "mode": "mission",
+        "persistent": cfg.options.persistent,
+        "resumed_from": cfg.options.resume.as_ref().and_then(|p|p.file_name()),
+        "operator_checks": cfg.options.acceptance,
+        "trusted_paths": cfg.options.trusted_paths,
         "workspace": cfg.repo,
         "sui_version": env!("CARGO_PKG_VERSION"),
         "approval": if cfg.session_approve.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
@@ -848,6 +1015,7 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
         audit: None,
         branch: None,
         accepted_sha: None,
+        operator_checks: vec![],
         control_usage: UsageAgg::default(),
         worker_usage: UsageAgg::default(),
         elapsed_ms: 0,
@@ -858,6 +1026,8 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
 
     // Native limits stay stable for the lifetime of this mission.
     let rt = MissionRt {
+        mcp,
+        supervisor,
         limits: crate::config::agent_limits(&cfg.repo),
     };
     // scoped so the body's borrows release before report finalization
@@ -871,14 +1041,30 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
         // than unwinding past it and leaving outcome stuck at "running"
         let guarded = std::panic::AssertUnwindSafe(async {
             tokio::select! {
-                r = &mut body => r.map(|f| (f, false)),
+                biased;
+                _ = async {
+                    if let Some(end) = deadline { tokio::time::sleep_until(end).await; }
+                    else { std::future::pending::<()>().await; }
+                } => Ok((Flow::Failed("persistent time budget exhausted".into()), false)),
+                _ = async {
+                    if let Some(supervisor)=&rt.supervisor { supervisor.stop_requested().await; }
+                    else { std::future::pending::<()>().await; }
+                } => Ok((Flow::Failed("cancelled".into()), true)),
                 _ = tokio::signal::ctrl_c() => {
                     Ok((Flow::Failed("cancelled".into()), true))
                 }
-                _ = async move { if let Some(n) = n { n.notified().await } else { std::future::pending().await } } => {
+                _ = async {
+                    if let Some(n) = n {
+                        let notified = n.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !cfg.cancel.as_ref().is_some_and(|(_, f)| f.load(Ordering::Acquire)) { notified.await; }
+                    } else { std::future::pending().await }
+                } => {
                     if let Some((_, f)) = &cfg.cancel { f.store(true, Ordering::Relaxed); }
                     Ok((Flow::Failed("cancelled".into()), true))
                 }
+                r = &mut body => r.map(|f| (f, false)),
             }
         });
         match futures_util::FutureExt::catch_unwind(guarded).await {
@@ -897,7 +1083,7 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
             }
         }
     };
-    let flow = flow?;
+    let flow = flow.unwrap_or_else(|e| Flow::Failed(format!("{e:#}")));
     if cancelled {
         journal.log("mission", json!({ "state": format!("{:?}", S::Cancelled) }));
         if cfg.events.is_none() {
@@ -908,32 +1094,28 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
     match flow {
         Flow::Accepted => report.outcome = "accepted".into(),
         Flow::Failed(why) => {
+            report.accepted_sha = None;
             journal.log("mission", json!({ "state": "Failed", "why": why }));
             report.outcome = format!("failed: {why}");
         }
     }
-    if let Some(tx) = &cfg.events {
-        let _ = tx.send(crate::events::UiEvent::RunDone {
-            run: cfg.run,
-            outcome: report.outcome.clone(),
-            accepted_sha: report.accepted_sha.clone(),
-        });
-    }
-
     // usage aggregation: bucket request events by role
     for f in std::fs::read_dir(&cfg.run_dir)? {
         let p = f?.path();
         if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        for line in std::fs::read_to_string(&p).unwrap_or_default().lines() {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(std::fs::File::open(&p)?);
+        for line in reader.lines() {
+            let line = line?;
             // cheap prefilter — most lines aren't request events; the
             // parsed check below stays authoritative (a payload could
             // legitimately contain this substring)
             if !line.contains("\"type\":\"request\"") {
                 continue;
             }
-            let e: Value = match serde_json::from_str(line) {
+            let e: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
@@ -941,12 +1123,17 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
                 continue;
             }
             let role = e["data"]["role"].as_str().unwrap_or("");
-            let agg = if role == "worker" {
-                &mut report.worker_usage
+            let (agg, profile) = if role == "worker" {
+                (&mut report.worker_usage, &cfg.worker)
+            } else if e["data"]["agent_id"] == "auditor" {
+                (
+                    &mut report.control_usage,
+                    cfg.auditor.as_ref().unwrap_or(&cfg.control),
+                )
             } else {
-                &mut report.control_usage
+                (&mut report.control_usage, &cfg.control)
             };
-            agg.add_journal(&e["data"]["usage"]);
+            agg.add_priced(&e["data"]["usage"], profile);
         }
     }
     report.elapsed_ms = t0.elapsed().as_millis();
@@ -962,6 +1149,7 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
         }),
     );
 
+    anyhow::ensure!(!journal.failed(), "Mission result could not be persisted");
     // worktrees persist on failure/cancel for inspection; cleaned on accept
     if report.outcome == "accepted" && !cfg.keep_worktrees {
         let wt_dir = worktree::worktrees_dir(&cfg.run_dir);
@@ -971,6 +1159,17 @@ async fn run_inner(cfg: &MissionCfg) -> Result<MissionReport> {
         // the control scratch branch holds no deliverable — drop it
         worktree::branch_delete(&cfg.repo, &format!("sui-control-{}", cfg.session)).await;
     }
+    if let Some(supervisor) = &rt.supervisor {
+        supervisor.finish(&report, cancelled)?;
+    }
+    if let Some(tx) = &cfg.events {
+        let _ = tx.send(crate::events::UiEvent::RunDone {
+            run: cfg.run,
+            outcome: report.outcome.clone(),
+            accepted_sha: report.accepted_sha.clone(),
+        });
+    }
+
     Ok(report)
 }
 
@@ -982,12 +1181,19 @@ async fn body(
     report: &mut MissionReport,
     journal: &mut Journal,
 ) -> Result<Flow> {
-    let mut escalations_left = 1usize;
-    let mut audit_repairs_left = 1usize;
+    let persistent = rt.supervisor.is_some();
+    let mut escalations_left = if persistent { 8 } else { 1 };
+    let mut audit_repairs_left = if persistent { 32 } else { 1 };
 
     macro_rules! state {
         ($s:expr) => {{
+            if $s != S::Accepted {
+                if let Some(supervisor) = &rt.supervisor {
+                    supervisor.stage(&format!("{:?}", $s), report.repairs, report.escalations)?;
+                }
+            }
             journal.log("mission", json!({ "state": format!("{:?}", $s) }));
+            anyhow::ensure!(!journal.failed(), "Mission evidence could not be persisted");
             if cfg.events.is_none() {
                 eprintln!("· mission: {:?}", $s);
             }
@@ -1010,75 +1216,92 @@ async fn body(
         Err(e) => fail!(format!("resolve repo HEAD: {e:#}")),
     };
     journal.log("mission_base", json!({"sha":base}));
+    let (restored_plan, completed) = if let Some(supervisor) = &rt.supervisor {
+        let (recorded, plan, completed) = supervisor.restored();
+        anyhow::ensure!(base == recorded, "HEAD changed during Mission setup");
+        (plan, completed)
+    } else {
+        (None, vec![])
+    };
     // Control roles (orchestrator, escalation) get a scratch worktree at
     // the mission base — they can read the real tree for planning
     // context but can never write into the user's checkout. It lives
     // under worktrees_dir so accept-cleanup reclaims it like the rest.
     let control_wt = worktree::worktrees_dir(&cfg.run_dir).join("control");
-    worktree::remove(&cfg.repo, &control_wt).await;
-    let _ = std::fs::remove_dir_all(&control_wt);
+    anyhow::ensure!(!control_wt.exists(), "choose a fresh control worktree");
     let control_branch = format!("sui-control-{}", cfg.session);
     if let Err(e) = worktree::add(&cfg.repo, &control_wt, &control_branch, &base).await {
         fail!(format!("control worktree: {e:#}"));
     }
-    // Shape invariants only — pure + sync so a malformed plan reprompts
-    // inside run_control. base_commit resolution happens async right
-    // after capture, where it ALSO has to equal the real HEAD.
-    let check_plan: PayloadCheck = Arc::new(move |p| {
-        let plan: MissionPlan =
-            serde_json::from_value(p.clone()).context("payload is not a mission plan")?;
-        plan::validate_shape(&plan)
-    });
-    let overview = {
-        let out = spawn_bounded(
-            &cfg.repo,
-            "git ls-files | head -200",
-            Duration::from_secs(10),
-            Duration::from_secs(10),
-            std::future::pending(),
-            None,
+    let mut plan = if let Some(saved) = restored_plan {
+        saved
+    } else {
+        // Shape invariants only — pure + sync so a malformed plan reprompts
+        // inside run_control. base_commit resolution happens async right
+        // after capture, where it ALSO has to equal the real HEAD.
+        let check_plan: PayloadCheck = Arc::new(move |p| {
+            let plan: MissionPlan =
+                serde_json::from_value(p.clone()).context("payload is not a mission plan")?;
+            plan::validate_shape(&plan)
+        });
+        let overview = {
+            let out = spawn_bounded(
+                &control_wt,
+                "git ls-files | head -200",
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                std::future::pending(),
+                None,
+            )
+            .await;
+            out.map(|o| o.stdout).unwrap_or_default()
+        };
+        let cap = match run_control(
+            cfg,
+            rt,
+            &cfg.control,
+            "orchestrator",
+            &control_wt,
+            prompts::orchestrator_task(&cfg.objective, &base, &overview),
+            check_plan,
         )
-        .await;
-        out.map(|o| o.stdout).unwrap_or_default()
-    };
-    let cap = match run_control(
-        cfg,
-        rt,
-        &cfg.control,
-        "orchestrator",
-        &control_wt,
-        prompts::orchestrator_task(&cfg.objective, &base, &overview),
-        check_plan,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => fail!(format!("orchestrator error: {e:#}")),
-    };
-    let plan: MissionPlan = {
-        match &cap.payload {
-            Some(p) => match serde_json::from_value(p.clone()) {
-                Ok(p) => p,
-                Err(e) => fail!(format!("plan decode: {e:#}")),
-            },
-            None => fail!(format!(
-                "orchestrator produced no valid plan{}",
-                cap.last_error
-                    .as_ref()
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default()
-            )),
-        }
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => fail!(format!("orchestrator error: {e:#}")),
+        };
+        let plan: MissionPlan = {
+            match &cap.payload {
+                Some(p) => match serde_json::from_value(p.clone()) {
+                    Ok(p) => p,
+                    Err(e) => fail!(format!("plan decode: {e:#}")),
+                },
+                None => fail!(format!(
+                    "orchestrator produced no valid plan{}",
+                    cap.last_error
+                        .as_ref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                )),
+            }
+        };
+        plan
     };
     // The plan declares which commit it branched from — validate()
     // already proved it resolves; here it must BE the actual base or the
     // merge window silently shifts. Reject drift instead of ignoring it.
-    match worktree::git_rev(&cfg.repo, &format!("{}^{{commit}}", plan.base_commit)).await {
+    match worktree::git_rev(&cfg.repo, &plan.base_commit).await {
         Ok(pb) if pb == base => {}
         Ok(pb) => fail!(format!(
             "plan base_commit {pb} is not repo HEAD {base} — replan from the real base"
         )),
         Err(e) => fail!(format!("resolve plan base_commit: {e:#}")),
+    }
+    plan.base_commit.clone_from(&base);
+    // The model may summarize the brief. Only the original request is the
+    // authoritative scope in the final review.
+    if let Some(supervisor) = &rt.supervisor {
+        supervisor.plan(&plan)?;
     }
     journal.log("plan", serde_json::to_value(&plan).unwrap_or_default());
     if let Some(tx) = &cfg.events {
@@ -1096,92 +1319,145 @@ async fn body(
         fail!(format!("integration worktree: {e:#}"));
     }
     report.branch = Some(integ_branch.clone());
-    let mut merged: Vec<String> = vec![];
-    // spawn-time base per task — repair rounds must diff against the
-    // revision the worktree actually came from, not a moved tip.
-    let mut task_bases: std::collections::HashMap<String, String> = Default::default();
+    let mut task_bases = std::collections::HashMap::new();
+    let mut rejected = std::collections::HashMap::new();
+    if let Some(supervisor) = &rt.supervisor {
+        for tree in supervisor.rejected() {
+            rejected.insert(tree, "An earlier audit rejected this exact candidate. Review the original objective, find a concrete gap, and fix it before requesting another audit.".to_owned());
+        }
+    }
 
-    // ── DISPATCH + per-wave INTEGRATION ─────────────────────────────
+    // Freeze dependency bases before starting a wave. Keep the pool full
+    // while earlier workers wait on I/O, then merge in plan order.
     for wave in plan::waves(&plan) {
         state!(S::Dispatching);
-        let mut results: Vec<(TaskContract, Result<TaskOut, String>, String)> = vec![];
-        if cfg.max_workers >= 2 && wave.len() == 2 {
-            let ta = &plan.tasks[wave[0]];
-            let tb = &plan.tasks[wave[1]];
-            let (ba, bb) = match tokio::join!(
-                base_for(cfg, ta, &base, &integ_branch),
-                base_for(cfg, tb, &base, &integ_branch),
-            ) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => {
-                    fail!(format!("task base resolution: {e:#}"))
-                }
+        let tip = worktree::head(&integ_wt).await?;
+        let mut queue = wave.iter().copied();
+        let mut running = futures_util::stream::FuturesUnordered::new();
+        let mut active = vec![];
+        let mut results = std::collections::BTreeMap::new();
+        let start = |i: usize| {
+            let contract = &plan.tasks[i];
+            let task_base = if contract.depends_on.is_empty() {
+                &base
+            } else {
+                &tip
             };
-            let (ra, rb) = tokio::join!(
-                spawn_task(cfg, rt, ta, &base, &integ_branch),
-                spawn_task(cfg, rt, tb, &base, &integ_branch),
-            );
-            results.push((ta.clone(), ra.map_err(|e| e.to_string()), ba));
-            results.push((tb.clone(), rb.map_err(|e| e.to_string()), bb));
-        } else {
-            for &i in &wave {
-                let t = &plan.tasks[i];
-                let tb = match base_for(cfg, t, &base, &integ_branch).await {
-                    Ok(b) => b,
-                    Err(e) => fail!(format!("task base resolution: {e:#}")),
-                };
-                let r = spawn_task(cfg, rt, t, &base, &integ_branch)
-                    .await
-                    .map_err(|e| e.to_string());
-                results.push((t.clone(), r, tb));
+            let prior = completed.iter().find(|f| f.id == contract.id);
+            async move {
+                let result = spawn_task(cfg, rt, contract, task_base, prior).await;
+                (i, task_base, prior.is_some(), result)
             }
+        };
+        use futures_util::StreamExt;
+        loop {
+            while running.len() < cfg.max_workers {
+                let Some(i) = queue.next() else { break };
+                active.push(i);
+                running.push(start(i));
+            }
+            if running.is_empty() {
+                break;
+            }
+            progress(cfg, &plan, report, &active, "working");
+            let (i, task_base, recovered, result) = running.next().await.unwrap();
+            active.retain(|&index| index != i);
+            if let Err(error) = &result {
+                if error.is::<persistence::Exhausted>() {
+                    fail!(error);
+                }
+                if recovered {
+                    fail!(format!(
+                        "cannot restore task {}: {error:#}",
+                        plan.tasks[i].id
+                    ));
+                }
+                if let Some(failure) = error.downcast_ref::<crate::provider::failure::Failure>() {
+                    if !failure.retryable {
+                        fail!(format!("provider needs attention: {failure}"));
+                    }
+                }
+            }
+            // A stopped or failed sibling must not lose this worker's
+            // validated result. Merging still follows deterministic plan order.
+            if let (Some(supervisor), Ok(out)) = (&rt.supervisor, &result) {
+                if out.ok {
+                    supervisor.finished(persistence::Finished {
+                        id: plan.tasks[i].id.clone(),
+                        base: out.task_base.clone(),
+                        sha: out.sha.clone(),
+                    })?;
+                }
+            }
+            results.insert(i, (task_base.to_owned(), recovered, result));
         }
-
-        for (contract, res, task_base) in results {
+        for (i, (task_base, recovered, res)) in results {
+            let contract = &plan.tasks[i];
             task_bases.insert(contract.id.clone(), task_base.clone());
-            let mut out = match res {
-                Ok(o) => o,
-                Err(e) => TaskOut {
-                    ok: false,
-                    branch: format!("sui-task-{}-{}", cfg.session, contract.id),
-                    sha: String::new(),
-                    changed: vec![],
-                    capsule: capsule("runtime", &e),
-                    task_base: task_base.clone(),
-                    gates: vec![],
-                },
-            };
-            if !out.ok {
-                // one repair round — the transcript gets the reason and
-                // attempt number, not just a bare stage name
-                state!(S::Repairing);
+            let mut out = res.unwrap_or_else(|error| TaskOut {
+                ok: false,
+                branch: format!("sui-task-{}-{}", cfg.session, contract.id),
+                sha: String::new(),
+                changed: vec![],
+                capsule: capsule("runtime", &format!("{error:#}")),
+                task_base: task_base.clone(),
+                gates: vec![],
+            });
+            let mut stalled = 0;
+            let mut previous = String::new();
+            let mut attempts = 0;
+            while !out.ok && attempts < if persistent { 32 } else { 1 } {
+                record_task(journal, &contract.id, &out);
+                let signature = format!("{}\n{:?}\n{}", out.sha, out.changed, out.capsule);
+                if signature == previous {
+                    stalled += 1;
+                    if stalled >= 2 {
+                        break;
+                    }
+                } else {
+                    stalled = 0;
+                }
+                previous = signature;
+                attempts += 1;
                 report.repairs += 1;
+                state!(S::Repairing);
+                progress(cfg, &plan, report, &[i], "repairing");
+                let why = out.capsule.lines().take(2).collect::<Vec<_>>().join(" ");
                 if let Some(tx) = &cfg.events {
-                    let why = out.capsule.lines().take(2).collect::<Vec<_>>().join(" ");
                     let _ = tx.send(crate::events::UiEvent::Phase {
                         run: cfg.run,
                         agent: "mission".into(),
-                        text: format!("repair attempt 1 for {} — {}", contract.id, why),
+                        text: format!("repair attempt {attempts} for {} — {why}", contract.id),
                     });
                 }
-                match repair_task(cfg, rt, &contract, &out, &task_base).await {
-                    Ok(o2) => out = o2,
-                    Err(e) => out.capsule = format!("{}\nrepair error: {e:#}", out.capsule),
+                match repair_task(cfg, rt, contract, &out, &task_base).await {
+                    Ok(next) => out = next,
+                    Err(e) => {
+                        if e.is::<persistence::Exhausted>() {
+                            fail!(e);
+                        }
+                        if let Some(failure) = e.downcast_ref::<crate::provider::failure::Failure>()
+                        {
+                            if !failure.retryable {
+                                fail!(format!("provider needs attention: {failure}"));
+                            }
+                        }
+                        out.capsule = capsule("runtime", &format!("{e:#}"));
+                    }
                 }
             }
+            let mut status = if recovered { "restored" } else { "ok" };
             if !out.ok {
+                record_task(journal, &contract.id, &out);
                 if escalations_left == 0 {
-                    fail!(format!(
-                        "task {} failed; repair and escalation budget exhausted",
-                        contract.id
-                    ));
+                    fail!(format!("task {} failed: {}", contract.id, out.capsule));
                 }
                 match escalate_and_respawn(
                     cfg,
                     rt,
                     report,
                     &plan,
-                    &contract,
+                    contract,
                     &out,
                     &mut escalations_left,
                     &base,
@@ -1189,7 +1465,10 @@ async fn body(
                 )
                 .await
                 {
-                    Ok(Esc::Recovered(o3)) => out = o3,
+                    Ok(Esc::Recovered(next)) => {
+                        out = next;
+                        status = "ok_after_escalation";
+                    }
                     Ok(Esc::Aborted) => {
                         fail!(format!("orchestrator aborted on task {}", contract.id))
                     }
@@ -1199,130 +1478,152 @@ async fn body(
                     )),
                     Err(e) => fail!(format!("escalation error: {e:#}")),
                 }
-            } else {
-                report.tasks.push(json!({
-                    "id": contract.id, "status": "ok",
-                    "sha": out.sha, "changed": out.changed }));
-                if let Some(tx) = &cfg.events {
-                    let _ = tx.send(crate::events::UiEvent::TaskRows(json!(report.tasks)));
-                }
             }
-            journal.log(
-                "task_result",
-                json!({
-                    "id": contract.id,
-                    "ok": out.ok,
-                    "branch": out.branch,
-                    "sha": out.sha,
-                    "changed": out.changed,
-                    "task_base": out.task_base,
-                    "capsule": out.capsule,
-                    "gates": out.gates,
-                }),
-            );
-            // serialize integration: merge each passing task immediately
             state!(S::Integrating);
-            if let Err(e) = worktree::merge(&integ_wt, &out.branch).await {
-                let conflict_out = TaskOut {
-                    capsule: capsule("merge_conflict", &format!("{e:#}")),
-                    ..out
-                };
-                if escalations_left > 0 {
-                    match escalate_and_respawn(
-                        cfg,
-                        rt,
-                        report,
-                        &plan,
-                        &contract,
-                        &conflict_out,
-                        &mut escalations_left,
-                        &base,
-                        &integ_branch,
-                    )
-                    .await
-                    {
-                        Ok(Esc::Recovered(o4)) => {
-                            if let Err(e2) = worktree::merge(&integ_wt, &o4.branch).await {
-                                fail!(format!("merge after escalation: {e2:#}"));
-                            }
-                            merged.push(o4.branch.clone());
-                        }
-                        Ok(Esc::Aborted) => {
-                            fail!(format!("orchestrator aborted on task {}", contract.id))
-                        }
-                        Ok(Esc::StillFailing) => {
-                            fail!(format!("merge conflict persists for {}", contract.id))
-                        }
-                        Err(e2) => fail!(format!("escalation error: {e2:#}")),
-                    }
-                } else {
-                    fail!(format!("merge conflict on {}: {e:#}", contract.id));
+            // A mutable task branch is never the unit of acceptance.
+            if let Err(error) = worktree::merge(&integ_wt, &out.sha).await {
+                if escalations_left == 0 {
+                    fail!(format!("merge conflict on {}: {error:#}", contract.id));
                 }
-            } else {
-                merged.push(out.branch.clone());
+                out.ok = false;
+                out.capsule = capsule("merge_conflict", &format!("{error:#}"));
+                record_task(journal, &contract.id, &out);
+                match escalate_and_respawn(
+                    cfg,
+                    rt,
+                    report,
+                    &plan,
+                    contract,
+                    &out,
+                    &mut escalations_left,
+                    &base,
+                    &integ_branch,
+                )
+                .await?
+                {
+                    Esc::Recovered(retry) => {
+                        out = retry;
+                        worktree::merge(&integ_wt, &out.sha).await?;
+                        status = "ok_after_escalation";
+                    }
+                    _ => fail!(format!("merge conflict persists for {}", contract.id)),
+                }
             }
+            task_bases.insert(contract.id.clone(), out.task_base.clone());
+            record_task(journal, &contract.id, &out);
+            report.tasks.push(
+                json!({"id":contract.id,"status":status,"sha":out.sha,"changed":out.changed}),
+            );
+            if let Some(supervisor) = &rt.supervisor {
+                supervisor.finished(persistence::Finished {
+                    id: contract.id.clone(),
+                    base: out.task_base,
+                    sha: out.sha,
+                })?;
+            }
+            progress(cfg, &plan, report, &[], "");
         }
     }
 
-    // deterministic gate on the combined candidate — once, after all merges
-    state!(S::Integrating);
-    let mut integ_lines = match run_integration_checks(&integ_wt, &plan, journal).await {
-        Ok(l) => l,
-        Err(e) => fail!(format!("{e:#}")),
-    };
-
-    // ── AUDIT (one repair round on failure) ─────────────────────────
-    loop {
-        state!(S::Auditing);
-        let diff = match worktree::diff(&integ_wt, &base).await {
-            Ok(d) => d,
-            Err(e) => {
-                // a diff failure audited as "empty diff" would certify
-                // nothing — fail loudly instead of silently passing
-                fail!(format!("integration diff: {e:#}"));
+    // A green model verdict cannot overrule a red gate. Each repair must
+    // change the candidate and pass a full, new round of deterministic checks.
+    let mut unchanged = 0;
+    let accepted = 'verify: loop {
+        state!(S::Integrating);
+        let tip = worktree::head(&integ_wt).await?;
+        worktree::verify_tip(&integ_wt, &tip).await?;
+        let tree = worktree::tree(&integ_wt, &tip).await?;
+        // A model changing its vote or a flaky check cannot erase a
+        // recorded failure. Require an actual change before reconsidering.
+        let reason = if let Some(prior) = rejected.get(&tree) {
+            unchanged += 1;
+            if unchanged >= 2 {
+                fail!(format!("no progress after two repair rounds: {prior}"));
             }
-        };
-        let diff = if diff.len() > 30_000 {
-            let i = crate::context::floor_char_boundary(&diff, 30_000);
-            format!("{}…<truncated>", &diff[..i])
+            String::clone(prior)
         } else {
-            diff
-        };
-        let gates = gate_summary(&plan, &integ_wt, &integ_lines, journal).await;
-        let risks = format!(
-            "repairs used: {}; escalations used: {}",
-            report.repairs, report.escalations
-        );
-        // The auditor runs inside the integration worktree — pin its tip
-        // so a model-side `git commit` can't land ungated, un-audited
-        // changes in the accepted candidate.
-        let pre_audit_tip = match worktree::git_rev(&integ_wt, "HEAD").await {
-            Ok(t) => t,
-            Err(e) => fail!(format!("pin integration tip: {e:#}")),
-        };
-        let (verdict, payload) =
-            match audit_once(cfg, rt, &integ_wt, &plan, &diff, &gates, &risks).await {
-                Ok(v) => v,
-                Err(e) => fail!(format!("audit error: {e:#}")),
+            unchanged = 0;
+            let checked = merged_checks(
+                cfg,
+                &plan,
+                &integ_wt,
+                &tip,
+                journal,
+                &mut report.operator_checks,
+            )
+            .await;
+            worktree::verify_tip(&integ_wt, &tip).await?;
+            let reason = match checked {
+                Err(e) if persistent => capsule("merged check", &format!("{e:#}")),
+                Err(e) => fail!(format!("{e:#}")),
+                Ok(gates) => {
+                    state!(S::Auditing);
+                    let diff = worktree::diff(&integ_wt, &base).await?;
+                    anyhow::ensure!(!diff.is_empty(), "no candidate changes to audit");
+                    let diff = if diff.len() > 30_000 {
+                        let i = crate::context::floor_char_boundary(&diff, 30_000);
+                        format!("{}…<truncated>", &diff[..i])
+                    } else {
+                        diff
+                    };
+                    let risks = format!(
+                        "repairs used: {}; escalations used: {}",
+                        report.repairs, report.escalations
+                    );
+                    let mut final_review = false;
+                    loop {
+                        if final_review {
+                            state!(S::Reviewing);
+                        }
+                        let (verdict, mut payload) = audit_once(
+                            cfg,
+                            rt,
+                            &integ_wt,
+                            &plan,
+                            &diff,
+                            &gates,
+                            &risks,
+                            final_review,
+                        )
+                        .await
+                        .context("audit error")?;
+                        worktree::verify_tip(&integ_wt, &tip)
+                            .await
+                            .context("auditor modified the integration candidate")?;
+                        payload["stage"] = json!(if final_review { "review" } else { "audit" });
+                        payload["sha"] = json!(tip);
+                        report.audit = Some(payload.clone());
+                        journal.log("audit", payload.clone());
+                        if let Some(tx) = &cfg.events {
+                            let _ = tx.send(crate::events::UiEvent::AuditResult(payload.clone()));
+                        }
+                        if verdict != "PASS" {
+                            // A fresh budget cannot turn a rejected diff into
+                            // a pass by drawing another verdict for it. An
+                            // interrupted command may still succeed on rerun.
+                            if let Some(supervisor) = &rt.supervisor {
+                                supervisor.reject(&tree)?;
+                            }
+                            break capsule(
+                                "audit",
+                                &format!(
+                                    "AUDIT REPAIR required. Required fixes: {}. Findings: {}",
+                                    payload["required_fixes"], payload["findings"]
+                                ),
+                            );
+                        }
+                        if !persistent || final_review {
+                            break 'verify tip;
+                        }
+                        final_review = true;
+                    }
+                }
             };
-        match worktree::git_rev(&integ_wt, "HEAD").await {
-            Ok(t) if t == pre_audit_tip => {}
-            Ok(t) => fail!(format!(
-                "auditor modified the integration candidate (tip moved to {t}) — \
-                 changes must come through task worktrees"
-            )),
-            Err(e) => fail!(format!("verify integration tip: {e:#}")),
-        }
-        report.audit = Some(payload.clone());
-        journal.log("audit", payload.clone());
-        if let Some(tx) = &cfg.events {
-            let _ = tx.send(crate::events::UiEvent::AuditResult(payload.clone()));
-        }
-        if verdict == "PASS" {
-            break;
-        }
+            rejected.insert(tree, reason.clone());
+            reason
+        };
         if audit_repairs_left == 0 {
-            fail!("audit failed; repair budget exhausted");
+            fail!(format!("repair budget exhausted: {reason}"));
         }
         audit_repairs_left -= 1;
         report.repairs += 1;
@@ -1332,70 +1633,62 @@ async fn body(
                 run: cfg.run,
                 agent: "mission".into(),
                 text: format!(
-                    "audit repair round — {} fix(es) required by auditor",
-                    payload["required_fixes"]
-                        .as_array()
-                        .map(|a| a.len())
-                        .unwrap_or(0)
+                    "Repair {} · {}",
+                    report.repairs,
+                    reason.lines().take(2).collect::<Vec<_>>().join(" ")
                 ),
             });
         }
-        let fixes = serde_json::to_string_pretty(&payload["required_fixes"]).unwrap_or_default();
-        let mut any_ok = false;
-        for t in plan.tasks.clone() {
-            // route the fix capsule to the owning worktree(s); workers
-            // verify their own diffs — with ≤2 workers this stays bounded
-            let fixes_msg = format!(
-                "AUDIT REPAIR for task {}. Auditor requires:\n{}\n\
-                 Your objective: {}\nOwned paths: {}\nAcceptance: {}",
-                t.id,
-                fixes,
-                t.objective,
-                t.owned_paths.join(", "),
-                t.acceptance.join("; ")
-            );
-            let Some(tb) = task_bases.get(&t.id).cloned() else {
-                continue; // task never dispatched — nothing to repair
-            };
+        let mut changed = false;
+        for (i, t) in plan.tasks.iter().enumerate() {
+            let tb = &task_bases[&t.id];
             let prev = TaskOut {
                 ok: false,
                 branch: format!("sui-task-{}-{}", cfg.session, t.id),
                 sha: String::new(),
                 changed: vec![],
-                capsule: capsule("audit", &fixes_msg),
+                capsule: reason.clone(),
                 task_base: tb.clone(),
                 gates: vec![],
             };
-            if let Ok(o) = repair_task(cfg, rt, &t, &prev, &tb).await {
-                if o.ok {
-                    any_ok = true;
-                }
+            progress(cfg, &plan, report, &[i], "repairing");
+            let out = repair_task(cfg, rt, t, &prev, tb).await?;
+            record_task(journal, &t.id, &out);
+            if !out.ok {
+                continue;
             }
+            let row = report.tasks.iter_mut().find(|r| r["id"] == t.id).unwrap();
+            if row["sha"] == out.sha {
+                continue;
+            }
+            worktree::merge(&integ_wt, &out.sha).await?;
+            *row = json!({"id":t.id,"status":"repaired","sha":out.sha,"changed":out.changed});
+            if let Some(supervisor) = &rt.supervisor {
+                supervisor.finished(persistence::Finished {
+                    id: t.id.clone(),
+                    base: tb.clone(),
+                    sha: out.sha,
+                })?;
+            }
+            changed = true;
         }
-        if !any_ok {
-            fail!("audit repair produced no passing candidate");
+        progress(cfg, &plan, report, &[], "");
+        if !changed && !persistent {
+            fail!("audit repair produced no changed, passing candidate");
         }
-        // deterministic re-integration from base
-        state!(S::Integrating);
-        if let Err(e) = worktree::reset_hard(&integ_wt, &base).await {
-            fail!(format!("reset integration tree: {e:#}"));
-        }
-        match integrate_all(&integ_wt, &merged, &plan, journal).await {
-            Ok(l) => integ_lines = l,
-            Err(e) => fail!(format!("re-integration after audit repair: {e:#}")),
-        }
-    }
-
-    state!(S::Accepted);
-    // bind the validation+audit record to the exact accepted candidate:
-    // the branch ref survives worktree cleanup and identifies the code.
-    // An unresolvable sha is a failure, not Some("") — the acceptance
-    // evidence must bind to a real commit.
-    let sha = match worktree::git_rev(&cfg.repo, &integ_branch).await {
-        Ok(s) if !s.is_empty() => s,
-        Ok(_) => fail!("accepted branch resolved to an empty revision"),
-        Err(e) => fail!(format!("resolve accepted branch: {e:#}")),
     };
+    let sha = worktree::git_rev(&cfg.repo, &integ_branch).await?;
+    anyhow::ensure!(sha == accepted, "integration branch moved after audit");
+    anyhow::ensure!(!journal.failed(), "Mission evidence could not be persisted");
+    journal.log(
+        "accepted",
+        json!({"sha": sha, "branch": integ_branch, "tasks": report.tasks, "audit": report.audit}),
+    );
+    anyhow::ensure!(
+        !journal.failed(),
+        "Mission acceptance could not be persisted"
+    );
+    state!(S::Accepted);
     report.accepted_sha = Some(sha.clone());
     if let Some(tx) = &cfg.events {
         let files: Vec<String> = report
@@ -1410,19 +1703,11 @@ async fn body(
             })
             .collect();
         let _ = tx.send(crate::events::UiEvent::ChangeSet {
+            base,
             files,
             sha: Some(sha.clone()),
         });
     }
-    journal.log(
-        "accepted",
-        json!({
-            "sha": sha,
-            "branch": integ_branch,
-            "tasks": report.tasks,
-            "audit": report.audit,
-        }),
-    );
     Ok(Flow::Accepted)
 }
 

@@ -1,6 +1,10 @@
 # sui configuration — copy to sui.toml in your project dir,
 # or ~/.config/sui/config.toml for global defaults.
-# Precedence: CLI flags > env vars > project sui.toml > global config > defaults.
+# One-shot defaults follow flags, environment, --config, project and user config.
+# A named profile chooses its own model, endpoint and credentials. Explicit
+# one-shot endpoint flags override those values. Account endpoints are fixed.
+# Interactive Sui uses saved user profiles and role choices. Run
+# sui settings --explain to see what applies to this terminal launch.
 
 [provider]
 # Optional request effort; omit for the provider default. Supported values depend
@@ -43,6 +47,7 @@ model = "gpt-5"
 # Provider retries do not consume it. Exhaustion reports unfinished work.
 max_turns = 60
 
+# A persistent Mission can continue across turn limits within its shared budget.
 # Per-attempt deadline for the provider call. Transient failures automatically
 # retry the pending request with backoff (0.5s up to 30s) until recovery or Stop /
 # Ctrl-C; mission task deadlines still apply. Permanent faults need attention.
@@ -61,7 +66,7 @@ context_compaction = true
 bash_timeout_ms = 120000
 bash_timeout_max_ms = 600000
 
-# Auto-approve all tool calls (same as -y flag). Default false = y/n/a prompt.
+# Auto-approve local changes and commands (-y). Web, browser and MCP grants stay independent.
 # NEVER bypasses the endpoint trust gate.
 # auto_approve = false
 
@@ -70,7 +75,9 @@ bash_timeout_max_ms = 600000
 
 # ── Named provider profiles (GLOBAL config only — ~/.config/sui/config.toml) ──
 # Profiles are ignored if defined in a project sui.toml.
-# Credentials bind to the profile's endpoint; key comes from key_env.
+# Store API keys in the named environment variable where possible.
+# The TUI sets keyring = true for an OS keyring entry scoped to the name and server.
+# Set keyring = false to ignore an older keyring entry for this name.
 #
 # [profiles.cheap]
 # base_url = "https://api.deepseek.com/v1"
@@ -170,7 +177,26 @@ bash_timeout_max_ms = 600000
 # inventory(action="files"|"symbols", query, path, limit) reads the current
 # workspace/worktree; symbols support Rust, JS/TS/TSX, Python and Go.
 
-# ── Persisted UI settings (GLOBAL config only — written by Settings → Save) ──
+# ── MCP servers (user configuration only) ──────────────────────────────────
+# Put these tables in ~/.config/sui/config.toml on the workspace host.
+# Sui ignores project entries and never connects merely to list aliases.
+# Use only trusted executables. Local processes run as your OS user.
+#
+# [mcp.source]
+# command = "/absolute/path/to/sui"
+# args = ["mcp", "serve", "--workspace", "/absolute/path/to/project"]
+# access = "ask"                     # ask (default), off or auto
+# tools = ["inventory", "code_context"] # required for auto, otherwise optional
+# timeout_seconds = 30               # 1–300
+# legacy = false                     # force initialize for older MCP servers if true
+#
+# [mcp.docs]
+# url = "https://tools.example.org/mcp" # plain HTTP allowed only for loopback
+# bearer_env = "DOCS_MCP_TOKEN"      # name of a host environment variable
+# access = "ask"
+# tools = ["search", "lookup"]
+
+# ── Terminal preferences (user config only, saved when changed) ──
 # Recent sessions / Resume and cache inspection are built into the palette and
 # Usage view; no extra service or configuration is needed. Recovery uses the
 # current trusted profiles/permissions and refuses changed request headers.
@@ -186,7 +212,15 @@ bash_timeout_max_ms = 600000
 # orchestrator_profile = "strong"
 # worker_profile = "cheap"
 # auditor_profile = "strong"         # unset = reuse orchestrator
-# worker_count = 1                   # 1–2
+# Optional model choices apply only to a role with a selected profile.
+# Choose the provider default to clear a role-specific choice.
+# solo_model = "fast"
+# orchestrator_model = "planner"
+# worker_model = "coder"
+# auditor_model = "reviewer"
+# worker_count = 1                   # 1–4 independent workers
+# persistent_minutes = 1440          # opt in to Persistent Missions, 1–1440. Omit for Standard.
+# mission_requests = 500             # 1–10000 attempts shared by roles, retries and compaction
 # reasoning = "auto"                 # "auto" | "hidden" | "expanded"
 # mouse = true                       # false = native terminal selection
 # acceptance = ["cargo test"]        # extra gates on the merged candidate

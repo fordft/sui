@@ -302,26 +302,64 @@ pixels. Recovery verifies each file and copies it into the new private run.
 
 ## Conflict control (mission mode)
 
-- Worktrees = filesystem isolation ONLY. They do not prevent semantic
-  collisions.
-- Ownership is runtime-enforced: `git diff --name-only` vs `owned_paths`
-  before every accepted commit. Violation → reject, or worker emits
-  `INTERFACE_CHANGE_REQUEST` to orchestrator.
-- Foundation-first: orchestrator defines interfaces → worker implements →
-  freeze M0 → parallel workers branch from M0.
-- Merge in task-id order; integration checks run once on the combined
-  candidate (identical commands on identical state — duplicates audited
-  out in the perf pass), with merged-tree acceptance re-runs journaled.
-- Orchestration state lives OUTSIDE the repo:
-  `~/.local/share/sui/runs/<run-id>/` (mission.json, workers/, events.jsonl).
+- The orchestrator assigns disjoint paths. The runtime checks recorded
+  history and the final tree against each contract, including changes a
+  worker committed itself. Worktrees share Git objects and host access.
+- The scheduler freezes each dependency wave's starting point, keeps up
+  to four independent workers busy and merges verified commits in plan
+  order. Worker acceptance runs again on the combined candidate, followed
+  by integration checks and operator checks.
+- A candidate with frozen test paths gets a separate verification worktree.
+  The runtime restores those paths from the original base there. Acceptance
+  binds the integration branch, checked tree, verdict and commit.
+- State lives under `~/.local/share/sui/runs/<run-id>/`. Interactive runs
+  use a child directory of the conversation. The runtime writes a
+  `mission.jsonl` journal and per-agent JSONL records. Persistent runs also
+  have a private `mission-checkpoint.json`.
 
-## Budgets (concrete stop conditions)
+## Budgets and recovery
 
-- worker: max turns, max output tokens, max wall-clock — stop, don't spiral
-- escalation: bounded packet, hard cap — 1 per mission (a worker that
-  can't finish after repair gets one control-model shot, then fail)
-- concurrency: pool 1 by default, max 2 — a wave only parallelizes on
-  exactly 2 independent tasks
+Standard Missions have bounded turns, one task repair before escalation,
+one escalation and one audit repair. Persistent Missions have a shared
+deadline of up to 86,400 seconds and 1–10,000 model attempts. Each provider
+attempt, including compaction and retry, reserves capacity before sending.
+The default is 500. Repeated identical work is detected across turn slices.
+The scheduler can escalate eight times and reopen the integrated candidate
+for repair up to 32 times. Rejected audit trees stay rejected across recovery.
+
+The supervisor atomically records the original brief, base, plan, immutable
+task commits, operator checks and budget usage. A writer lock excludes active
+recovery and a separate lock prevents concurrent resumes of the same source.
+Recovery creates a new run at the same base, restores only committed work in
+new worktrees, rechecks ownership, reruns gates, and requires fresh audit
+and final review. The reviewer receives the original brief and a fresh
+control session. Only the runtime can report acceptance.
+
+### Background execution and Desktop protocol 7
+
+The CLI can launch a separate Unix session and waits for an inspectable
+checkpoint. Desktop sends a bounded job description to a new copy of its
+host executable through a private pipe. The worker resolves credentials
+locally and checks the provider, web and MCP destinations against the
+launching bridge. Paused aliases stay paused. Local commands execute in
+worktrees. Independent permissions that require interaction are denied
+when there is no UI. There is no network listener or automatic restart.
+
+The conversation records the launch first. Status, stop, recovery and review
+are scoped to the recorded run directories and workspace. On reconnect,
+the bridge checks the host checkpoint and serializes terminal observations
+behind any active turn. An open Desktop periodically requests status for
+live jobs in the current chat. Jobs do not depend on that polling.
+
+## MCP
+
+The user-owned registry provides stable `mcp_list`, `mcp_tools` and
+`mcp_call` schemas. Server catalogs arrive as bounded untrusted tool data.
+Sessions include the registry digest. The runtime checks access before
+connection or token lookup. Local stdio children have a filtered environment
+and their own process group. HTTP requests refuse redirects. The separate
+`sui mcp serve` entry point routes only to inventory and code context
+against one selected root. See [the protocol and trust boundaries](docs/mcp.md).
 
 ## Metrics
 
@@ -338,7 +376,7 @@ Miss taxonomy: MODEL_CHANGED, EPOCH_CHANGED, TOOL_SCHEMA_CHANGED,
 PREFIX_CHANGED, REASONING_CONFIG_CHANGED, TTL_EXPIRED, PROVIDER_ROUTING,
 BELOW_MIN_PREFIX, UNKNOWN.
 
-## Safety posture (v0.1, honest limits)
+## Execution boundaries
 
 - **Path guard ≠ sandbox.** `resolve()` blocks `..`, absolute, and symlink
   escapes, but a TOCTOU window remains (openat2/RESOLVE_BENEATH later).
@@ -396,7 +434,7 @@ invalidation. ≤20 requests/profile, one retry on transport errors, results
 table + checks + cost estimate written to the run dir. Profiles without
 credentials run anyway and report **UNVERIFIED**.
 
-## Mission mode (v0.2, explicitly selected)
+## Mission execution
 
 `sui-mission --control-profile strong --worker-profile cheap --task "…"`.
 Models produce typed artifacts; the **Rust state machine** owns scheduling
@@ -411,19 +449,19 @@ Accepted | Failed | Cancelled`, with `Repairing` as a bounded side-state.
 - **Workers** (cheap profile, homogeneous): one worktree each under
   `~/.local/share/sui/runs/<mission>/worktrees/`, first user message is a
   bounded task contract — no orchestrator history is copied. Pool = 1 by
-  default, max 2, concurrency only on a 2-task independent wave.
+  default, with a cap of four independent workers in each wave.
 - **Validation**: ownership is checked twice — plan-time overlap rejection
   and post-work `git diff` vs `owned_paths`. Acceptance commands run via
   the same bounded process path as `bash` (filtered env, pgid kill).
 - **Integration**: passing task branches merge in-order into
   `sui-mission-<id>` (a worktree, never the original checkout).
-  `integration_checks` gate the combined candidate. Conflicts escalate.
-- **Repair/escalation**: 1 repair round per task (fresh worker session,
+  Worker, integration and operator checks gate the combined candidate. Conflicts stop the run.
+- **Standard repair/escalation**: 1 repair round per task (fresh worker session,
   failure capsule only). Escalation = a fresh control session deciding
   retry-with-revised-contract or abort; budget 1 per mission.
 - **Audit** (strong profile, separate session): sees objective, contracts,
   integrated diff, runtime-computed gate results, and repair history —
-  submits PASS/FAIL + required_fixes. One audit-repair round.
+  submits PASS/FAIL + required_fixes. Persistent mode adds a final review.
 - **Cache families**: control plane (orchestrator, auditor, escalation)
   shares `CONTROL_SYSTEM` + identical tools — one stable strong-model
   prefix; role text lives in the volatile tail. Workers share
@@ -496,7 +534,7 @@ reuse (tool schemas are cache-relevant; the report measures, not infers).
 Fresh repair sessions trade prior-history reuse for bounded context — kept
 deliberately; repair cost/success is measured before any second strategy.
 
-Deferred: auto mode-selection, pools >2, persistent repository-wide indexing. Native proactive compaction
+Automatic mode selection and persistent repository-wide indexing are deferred. Native proactive compaction
 uses an append-only summary request and an explicit checkpoint epoch transition.
 
 ## Desktop transport
@@ -547,6 +585,27 @@ only while the preview panel is open and no dialog is up. Window chrome follows
 the platform: macOS inset traffic lights, Windows caption-button overlay, native
 frame on Linux.
 
+## Settings and model selection
+
+The Desktop Settings page mirrors composer state from the current chat.
+It uses one dialog at a time and restores the previous selection and focus
+when a picker closes. Presentation preferences stay in local storage. Changes
+that require the Rust host show a pending state until the host responds.
+
+The terminal resolves a connection per role. Each role may override its
+profile's default model. Choosing the profile and choosing the model form
+one operation. Cancelling either leaves the existing assignment untouched.
+The same resolver supplies the settings explanation and the live profile.
+Temporary launch flags become the session baseline and stay out of unrelated
+preference saves.
+
+User configuration writes take a short file lock, patch the affected
+fields in the latest TOML and publish a private file atomically. Edits
+preserve other sections and comments. Model-only edits preserve an existing
+credential for the same endpoint. A new endpoint requires a new connection in
+the terminal form. Turning authentication off clears the active credential
+and disables old keyring lookups for that name.
+
 ## TUI
 
 `sui tui` — Ratatui/Crossterm shell over the frozen core. The UI renders
@@ -564,7 +623,7 @@ prefixes are unchanged).
   endpoint is previewed; no `/v1` guessing.
 - **Roles**: Solo profile; Mission orchestrator/workers/auditor (auditor
   defaults to the orchestrator profile). Any provider may fill any role;
-  no profile is hardcoded to a vendor. Worker concurrency 1–2 (cap kept).
+  no profile is hardcoded to a vendor. Worker concurrency ranges from one to four.
 - **Keys**: masked entry; environment, session, OS keyring, or explicitly
   selected owner-only config storage. Headless hosts use config storage.
   Keys never hit journals or chat; account tokens use separate private stores.
@@ -651,7 +710,7 @@ prefixes are unchanged).
   (journal remains the durable record). Live provider status stays
   `UNVERIFIED` until certified with real credentials.
 
-## Build order
+## Historical milestones
 
 - **v0** fast path: worker loop + 10 tools + journal + context compiler +
   OpenAI-compatible provider + permission gate — done

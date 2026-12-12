@@ -6,6 +6,64 @@ Rust process on the selected machine owns model requests, tools, permission
 decisions, journals and session recovery. The desktop does not reimplement the
 agent loop.
 
+## Try a Mission without an API key
+
+Install stable Rust, Git and Node.js 24. From this directory run
+
+```sh
+npm ci
+npm run demo
+npm run demo -- --background
+npm run demo:terminal
+```
+
+The demo creates a temporary project and supplies deterministic model
+responses over loopback. It runs real workers and Node tests, checks the
+original checkout, opens the resulting diff and removes the fixture.
+The background version also replaces the bridge while the job is running.
+For the terminal demo, press Enter to start the prepared request, inspect
+the Changes tab and press Ctrl+Q to exit.
+On a headless Linux host, use `xvfb-run -a npm run demo`. To regenerate
+the README walkthrough with FFmpeg, run [test/record-demo.sh](test/record-demo.sh).
+
+## Persistent Missions
+
+Select **Mission** in the composer. Enter discusses the task. **Run mission**
+starts execution. In **Mission options**, choose a time limit, request cap,
+one to four parallel workers, custom role profiles and any required commands.
+Set **Keep working after I disconnect** for runs that should continue on the
+host when the app or SSH connection closes. Wait until the background card
+appears. Use the same chat later to refresh status, stop the run or review it.
+Prompts that need a person are denied when running in the background.
+
+![Persistent Mission options](../docs/images/mission-options.png)
+
+The original checkout stays at its current commit. A successful run
+provides a reviewable commit. A stopped run offers **Resume** if the
+original base is unchanged. This starts a new budget and validates saved
+commits. [See the Mission guide](../docs/missions.md) for recovery limits
+and instructions to inspect a run from the host terminal.
+
+## MCP tools
+
+Choose **MCP servers** in the sidebar to inspect permissions and enabled
+tools on the connected host. Pause or re-enable a server between turns.
+Pausing clears its approvals and affects future work on this connection.
+A background job already running uses the permissions it started with.
+[Manage server entries on the project host](../docs/mcp.md).
+
+## Settings
+
+Use **Settings** in the sidebar or ⌘, on Mac and Ctrl+, on Linux.
+**Chat** follows the active conversation. You can choose a model,
+adjust supported reasoning levels, switch mode and open Mission options.
+**Permissions** explains the effect of each local choice and links to MCP.
+**Appearance** and **Companion** affect only this device.
+Use Esc to return from a picker without losing the draft.
+[See the illustrated guide](../docs/settings.md).
+
+![Desktop Chat settings](../docs/images/settings.png)
+
 ## Interface
 
 - **Layout:** a collapsible sidebar (projects and recent chats), the
@@ -23,7 +81,10 @@ agent loop.
   Jump to latest returns to the end of a long conversation when you scroll up.
 - **Model picker:** click the model badge above the composer to search all
   visible models from connected ChatGPT accounts and the host's configured
-  profiles. Each account keeps a private 15-minute catalog cache; **Refresh models**
+  profiles. **+ Add a provider** and **Edit current provider** open on the
+  connected host. Saving returns to the model list without sending your draft.
+  Leave the key field empty when offered to keep the existing credential for
+  the same server. Each account keeps a private 15-minute catalog cache. **Refresh models**
   reloads it. Reasoning levels and defaults follow each account model's metadata.
   Unsupported catalog modes are disabled. Switching models or reasoning carries
   portable conversation text into a fresh native session and preserves the draft.
@@ -34,7 +95,7 @@ agent loop.
   fail explicitly, leaving the source chat available.
   Switching is disabled while a turn runs. Saved chats restore their selected
   model without changing the account profile or signing in again.
-- **Themes:** system, light, or dark, from Appearance & companion. Fonts are
+- **Themes:** system, light, or dark, from Settings → Appearance. Fonts are
   bundled (Inter, SIL OFL); Thai and other scripts use your system fonts.
 - **Window chrome:** macOS keeps its traffic lights in the title row, Windows
   draws its caption buttons over it, and Linux keeps the native window frame.
@@ -100,11 +161,10 @@ agent loop.
   and asks `?` when it needs an approval (the buttons remain the only way to
   approve), cheers or frets when a run ends, naps after 45 seconds, follows your
   cursor, looks down while you type, and can be clicked or picked up. Choose its
-  color, accessory, size, and name — or turn it off — in Appearance &
-  companion. Motion can be Full, Calm (it stays put), or Off; it defaults to Calm
+  color, accessory, size, and name — or turn it off — in Settings → Companion. Motion can be Full, Calm (it stays put), or Off; it defaults to Calm
   when the system asks for reduced motion.
 - **Shortcuts** (⌘ on macOS, Ctrl elsewhere): B sidebar, J preview, K project
-  search, N new chat, `,` appearance.
+  search, N new chat, `,` Settings.
 
 Appearance choices are stored on this device only and never sent to SUI.
 
@@ -136,8 +196,11 @@ minimum window size; Desktop publishing requires that test to pass too.
 The app's sidebar checks GitHub Releases for a newer Mac build and can download,
 verify, and open its DMG. Drag the app to Applications to finish updating.
 
-**Mac installation without an Apple Developer account (0.11.6 and newer):**
-the app and its embedded binaries are ad-hoc signed, with the JIT and library
+## Install on macOS
+
+[Download SUI Desktop](https://github.com/fordft/sui/releases/latest).
+Choose the `arm64.dmg` for Apple Silicon or `x64.dmg` for Intel.
+The app and its embedded binaries are ad-hoc signed, with the JIT and library
 validation entitlements Electron needs on Apple Silicon. Ad-hoc signatures
 verify package integrity; they do not provide Apple Developer ID trust or
 notarization. Gatekeeper can still block a downloaded DMG app.
@@ -157,21 +220,34 @@ open "$HOME/Applications/SUI Desktop.app"
 
 To inspect the installer first, download it to a file and run
 `sh install-desktop.sh`. An optional absolute directory argument changes the
-installation location; `SUI_TAG=v0.11.7 sh install-desktop.sh` pins a release.
+installation location; `SUI_TAG=v0.20.0 sh install-desktop.sh` pins a release.
 Use the same location for later updates. If you installed manually in
 `/Applications`, pass `/Applications` when it is writable to your user, or
 remove the older copy after installing to `~/Applications`.
 
-The in-app update button still opens a DMG for manual installation. For a
-blocked direct download, use System Settings → Privacy & Security → Open Anyway
-if macOS offers it, or rerun the explicit installer. Normal Finder first launch
-without an exception, and automatic install/restart, still require an Apple
-Developer Program account, Developer ID signing, and notarization.
+The in-app update button opens a DMG for manual installation.
+If macOS blocks an app you trust, see
+[Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
+Confirm the source of the app and the release checksum before proceeding.
 
-On Linux, `npm run dist:linux` builds an AppImage (x86-64 or ARM64, matching the
-machine). It is not built in CI. Native Windows is not supported because SUI does
-not ship a Windows binary (use SSH to a Linux host or WSL2). The window chrome
-has a Windows path (caption-button overlay) that has not been run on Windows.
+## Install on Linux
+
+Open [Releases](https://github.com/fordft/sui/releases/latest) and download a
+Linux x64 build. Match its SHA-256 digest against the accompanying
+`SUI-Desktop-<version>-SHA256SUMS.txt`. Both packages include the Rust engine.
+
+- **Debian and Ubuntu.** Choose the `linux-amd64.deb` package and open it
+  in the system software installer. Then launch **SUI Desktop**.
+- **Other x64 distributions.** Make the `linux-x86_64.AppImage` executable
+  with your file manager or `chmod +x`, then open it. The AppImage needs
+  FUSE support and a system that permits Chromium sandboxing. If user
+  namespaces are unavailable, use the Debian package on a compatible system
+  or install the [terminal app](../docs/guide.md#install).
+- **Source builds.** `npm run dist:linux` builds both formats for the host
+  architecture. CI verifies the x64 packages, compares their embedded
+  engine and app files, and starts the installed app with the sandbox enabled.
+
+Native Windows Desktop packages are unavailable. The CLI also runs in WSL2.
 
 ## Use
 
@@ -214,8 +290,7 @@ has a Windows path (caption-button overlay) that has not been run on Windows.
    text-only annotation. Images travel through the existing private image
    transport and replay storage, never through connection preferences.
 
-Desktop 0.12.11 requires protocol 6 on its CLI host (Sui 0.12.11 or newer);
-update both together. Older hosts fail before starting a session or model call.
+Desktop 0.20.0 uses protocol 7. Update the Rust host and Desktop together. Older hosts fail before starting a session or model call.
 The new CLI still accepts older Desktop protocols, and existing journals stay
 compatible. Device-local draft files are additive; an older Desktop ignores
 them without deleting them. The

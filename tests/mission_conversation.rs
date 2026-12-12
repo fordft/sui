@@ -491,3 +491,177 @@ fn oversized_discussion_stops_before_planning_and_stays_blocked_after_resume() {
     bridge.close();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn desktop_persistent_budget_and_reconnect_require_explicit_same_conversation_resume() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let commit = base.clone();
+    let port = common::serve(move |_, msgs| {
+        let prompt = msgs
+            .iter()
+            .map(|m| m["content"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if prompt.contains("control plane") {
+            if prompt.contains("ROLE: auditor") {
+                return sse_tool_calls(submit(
+                    json!({"verdict":"PASS","findings":[],"required_fixes":[]}),
+                ));
+            }
+            return sse_tool_calls(submit(json!({
+                "objective":"one", "base_commit":*commit.lock().unwrap(),
+                "tasks":[{"id":"T","objective":"create a","owned_paths":["a"],"acceptance":["test -f a"]}]
+            })));
+        }
+        if msgs.last().unwrap()["role"] == "tool" {
+            return sse_text("done");
+        }
+        sse_tool_calls(json!([tc(
+            "a",
+            "write_file",
+            r#"{"path":"a","content":"test"}"#
+        )]))
+    });
+    let root = fixture(port);
+    let repo = root.join("workspace");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "base"]);
+    *base.lock().unwrap() = git(&repo, &["rev-parse", "HEAD"]);
+    let mut bridge = Bridge::open(&root, None);
+    let hello = bridge.next();
+    for invalid in [
+        json!({"background":true}),
+        json!({"persistent_minutes":1441}),
+        json!({"max_requests":20}),
+        json!({"max_workers":5}),
+        json!({"acceptance":[""]}),
+    ] {
+        let mut command = json!({"type":"run_mission","run":1,"text":"Create a"});
+        command
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        bridge.send(command);
+        assert_eq!(bridge.next()["type"], "send_error");
+    }
+    bridge.send(json!({"type":"run_mission","run":2,"text":"Create a","persistent_minutes":1440,"max_requests":3,"max_workers":4,"acceptance":["grep -q test a"]}));
+    let events = bridge.until("run_done");
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "mission_progress" && e["used"] == 3 && e["seconds"] == 86400));
+    let result = events
+        .iter()
+        .find(|e| e["type"] == "mission_result")
+        .unwrap();
+    assert_eq!(result["checkpoint"]["resumable"], true, "{result}");
+    let directory = result["run_dir"].clone();
+    bridge.close();
+    let resume = json!({"type":"run_mission","run":3,"text":"","persistent_minutes":60,"max_requests":2,"resume":directory});
+    let mut unrelated = Bridge::open(&root, None);
+    unrelated.next();
+    unrelated.send(resume.clone());
+    assert_eq!(unrelated.next()["type"], "send_error");
+    unrelated.close();
+    let mut resumed = Bridge::open(&root, hello["run_id"].as_str());
+    let hello = resumed.next();
+    assert_eq!(hello["mission_results"].as_array().unwrap().len(), 1);
+    assert_eq!(hello["mission_results"][0]["checkpoint"]["resumable"], true);
+    resumed.send(resume);
+    let events = resumed.until("run_done");
+    assert_eq!(events.last().unwrap()["outcome"], "accepted", "{events:?}");
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "mission_check" && e["kind"] == "operator" && e["ok"] == true));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "mission_result" && e["checkpoint"]["resumable"] == false));
+    resumed.close();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn desktop_background_survives_disconnect_and_controls_are_bound_to_the_chat() {
+    let port = common::serve(|_, _| {
+        std::thread::sleep(Duration::from_secs(3));
+        sse_text("slow response")
+    });
+    let root = fixture(port);
+    let repo = root.join("workspace");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "user.name", "Fixture"]);
+    git(&repo, &["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let mut original = Bridge::open(&root, None);
+    let id = original.next()["run_id"].as_str().unwrap().to_owned();
+    original.send(json!({"type":"run_mission","run":1,"text":"Task","background":true}));
+    assert_eq!(original.next()["type"], "send_error");
+    original.send(json!({"type":"run_mission","run":2,"text":"Keep running after I leave","persistent_minutes":1440,"max_requests":15,"background":true}));
+    let events = original.until("run_done");
+    assert_eq!(
+        events.last().unwrap()["outcome"],
+        "background",
+        "{events:?}"
+    );
+    let job = events
+        .iter()
+        .find(|e| e["type"] == "mission_result")
+        .unwrap();
+    assert_eq!(job["checkpoint"]["active"], true, "{job}");
+    let directory = job["run_dir"].clone();
+    original.close();
+
+    let query = json!({"type":"mission_status", "directory":directory});
+    let stop = json!({"type":"stop_mission", "directory":directory});
+    let mut stranger = Bridge::open(&root, None);
+    stranger.next();
+    for command in [query.clone(), stop.clone()] {
+        stranger.send(command);
+        assert!(stranger.until("mission_status").last().unwrap()["error"].is_string());
+    }
+    stranger.close();
+
+    let mut connected = Bridge::open(&root, Some(&id));
+    let hello = connected.next();
+    assert_eq!(
+        hello["mission_results"][0]["checkpoint"]["active"], true,
+        "{hello}"
+    );
+    connected.send(query.clone());
+    let status = connected.until("mission_status").pop().unwrap();
+    assert_eq!(status["checkpoint"]["stop_requested"], false);
+    assert_eq!(status["checkpoint"]["max_requests"], 15);
+    connected.send(stop);
+    assert_eq!(
+        connected.until("mission_status").last().unwrap()["checkpoint"]["stop_requested"],
+        true
+    );
+    let mut final_status = Value::Null;
+    for _ in 0..100 {
+        connected.send(query.clone());
+        final_status = connected.until("mission_status").pop().unwrap();
+        if final_status["checkpoint"]["active"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        final_status["checkpoint"]["stage"], "Cancelled",
+        "{final_status}"
+    );
+    assert_eq!(final_status["checkpoint"]["resumable"], true);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    connected.close();
+    let restored = Bridge::open(&root, Some(&id));
+    let result = restored.next()["mission_results"][0].clone();
+    assert!(
+        result["outcome"].as_str().unwrap().contains("cancelled"),
+        "{result}"
+    );
+    restored.close();
+    std::fs::remove_dir_all(root).unwrap();
+}

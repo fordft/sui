@@ -5,7 +5,6 @@
 mod common;
 
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,10 +21,12 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let fixture = Self(root);
-        fixture.write("cargo", "#!/bin/bash\nprintf 'run\\n' >> runs.txt\nprintf '%s\\n' \"$@\" > argv.txt\nif [ -f sleep.txt ]; then\n  printf '%s\\n' \"$$\" > pid.txt\n  exec /bin/sleep 30\nfi\n/bin/cat stdout.txt\n/bin/cat stderr.txt >&2\nIFS= read -r fixture_status < status.txt\nexit \"$fixture_status\"\n");
-        std::fs::set_permissions(
+        // Executing a freshly written script can yield ETXTBSY when a
+        // concurrent fork inherits the open writer before exec. Link a
+        // fixed, executable fixture and keep only data in the scratch dir.
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/output/cargo"),
             fixture.0.join("cargo"),
-            std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
         fixture.set_output("", "", 0);
@@ -305,7 +306,7 @@ async fn incomplete_pipe_drain_never_promotes_a_complete_looking_suite_to_recove
     }
     let fixture = Fixture::new();
     fixture.set_output(&passing_suite(80, false, ""), "", 0);
-    fixture.write("cargo", "#!/bin/bash\nprintf 'run\\n' >> runs.txt\n/bin/cat stdout.txt\n/usr/bin/setsid /bin/bash -c 'printf \"%s\\n\" \"$$\" > escaped-pid.txt; exec /bin/sleep 30' &\nwhile [ ! -f escaped-pid.txt ]; do /bin/sleep 0.01; done\nexit 0\n");
+    fixture.write("escape.txt", "");
     let escaped = EscapedChild(fixture.0.join("escaped-pid.txt"));
     let ctx = fixture.ctx();
     let args = json!({"command":fixture.command("test")});

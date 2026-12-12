@@ -9,11 +9,16 @@
   const BLOCK_START = /^(\s{0,3}(`{3,}|~{3,})|\s{0,3}#{1,6}\s|\s{0,3}>|\s{0,3}([-*+]|\d+[.)])\s|\s{0,3}([-*_])( *\4){2,} *$)/;
 
   function parse(src) {
-    const lines = String(src).replace(/\r\n?/g, '\n').split('\n');
+    return parseLines(String(src).replace(/\r\n?/g, '\n').split('\n'));
+  }
+
+  function parseLines(lines, starts) {
     const out = [];
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      if (starts) starts.push(i);
       const fence = /^ {0,3}(`{3,}|~{3,})\s*([\w+#.-]*)[^\n]*$/.exec(line);
       if (fence) {
         const mark = fence[1];
@@ -27,7 +32,6 @@
         out.push({ type: 'code', lang: fence[2], text: body.join('\n'), closed });
         continue;
       }
-      if (!line.trim()) { i++; continue; }
       const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
       if (heading) { out.push({ type: 'h', level: Math.min(heading[1].length, 3), text: heading[2] }); i++; continue; }
       if (/^\s{0,3}([-*_])( *\1){2,} *$/.test(line)) { out.push({ type: 'hr' }); i++; continue; }
@@ -163,7 +167,41 @@
     container.replaceChildren(frag);
   }
 
-  const api = { parse, inline, render };
+  // A partial line may still turn a paragraph into a list, or the apparent
+  // last horizontal rule back into paragraph text. Keep the last two blocks
+  // editable. Earlier nodes (including a focused Copy button) stay in place.
+  function stream() {
+    let tail = '';
+    let editable = 0;
+    let afterCR = false;
+    return function append(chunk) {
+      // A CR/LF split across frames is one line break.
+      const next = afterCR && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
+      if (chunk) afterCR = chunk.endsWith('\r');
+      const lines = (tail + next.replace(/\r\n?/g, '\n')).split('\n');
+      const starts = [];
+      const blocks = parseLines(lines, starts);
+      const stable = Math.max(0, blocks.length - 2);
+      tail = lines.slice(starts[stable] ?? Math.max(0, lines.length - 1)).join('\n');
+      const remove = editable;
+      editable = blocks.length - stable;
+      return { remove, blocks };
+    };
+  }
+
+  function writer(container) {
+    const append = stream();
+    container.classList.add('prose');
+    return chunk => {
+      const { remove, blocks } = append(chunk);
+      const frag = document.createDocumentFragment();
+      for (const b of blocks) frag.append(block(b));
+      for (let i = 0; i < remove; i++) container.lastChild.remove();
+      container.append(frag);
+    };
+  }
+
+  const api = { parse, inline, render, stream, writer };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else window.SuiMarkdown = api;
 })();

@@ -10,6 +10,15 @@ const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const html = read('index.html');
 const pkg = JSON.parse(read('package.json'));
 
+test('Linux packages include the locked Rust engine and keep the browser sandbox', () => {
+  assert.equal(pkg.build.linux.artifactName, 'SUI.Desktop-${version}-linux-${arch}.${ext}');
+  assert.deepEqual(pkg.build.linux.target, ['AppImage', 'deb']);
+  assert.deepEqual(pkg.build.linux.executableArgs, []);
+  assert.ok(read('main.js').includes("app.commandLine.hasSwitch('no-sandbox')"));
+  assert.ok(read('main.js').includes('app.enableSandbox()'));
+  assert.match(pkg.scripts['dist:linux'], /cargo build --locked/);
+});
+
 test('Mac artifact names include architecture without spaces', () => {
   assert.equal(pkg.build.mac.artifactName, 'SUI.Desktop-${version}-${arch}.${ext}');
 });
@@ -54,7 +63,7 @@ test('markup stays inside the CSP: no inline script, style, or handlers', () => 
 
 test('every element id the scripts reach for exists in the page', () => {
   const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]));
-  for (const file of ['app.js', 'ui.js', 'chats.js', 'review.js']) {
+  for (const file of ['app.js', 'ui.js', 'settings.js', 'chats.js', 'mission.js', 'review.js']) {
     const source = read(file);
     const used = [...source.matchAll(/\$\('([\w-]+)'\)/g), ...source.matchAll(/getElementById\('([\w-]+)'\)/g), ...source.matchAll(/\bfor \(const id of \[([^\]]+)\]/g)]
       .flatMap(m => (m[0].startsWith('for') ? [...m[1].matchAll(/'([\w-]+)'/g)].map(x => x[1]) : [m[1]]));
@@ -69,7 +78,7 @@ test('every element id the scripts reach for exists in the page', () => {
 test('the preload API covers every window.sui call the renderer makes', () => {
   const exposed = new Set([...read('preload.js').matchAll(/^\s{2}(\w+):/gm)].map(m => m[1]));
   const calls = new Set();
-  for (const file of ['app.js', 'ui.js', 'boot.js', 'chats.js', 'review.js', 'recovery.js']) for (const m of read(file).matchAll(/window\.sui\??\.(\w+)/g)) calls.add(m[1]);
+  for (const file of ['app.js', 'ui.js', 'boot.js', 'settings.js', 'chats.js', 'mission.js', 'review.js', 'recovery.js']) for (const m of read(file).matchAll(/window\.sui\??\.(\w+)/g)) calls.add(m[1]);
   assert.ok(calls.size > 8);
   for (const call of calls) assert.ok(exposed.has(call), `window.sui.${call} is exposed by preload.js`);
 });

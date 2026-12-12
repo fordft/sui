@@ -170,6 +170,23 @@ pub enum UiEvent {
         agent: String,
         text: String,
     },
+    /// Runtime budget and checkpoints (all parallel roles combined).
+    MissionProgress {
+        run: u64,
+        seconds: u64,
+        used: usize,
+        limit: usize,
+        repairs: usize,
+        completed: usize,
+        total: usize,
+    },
+    MissionCheck {
+        run: u64,
+        kind: String,
+        command: String,
+        ok: bool,
+        elapsed_ms: u128,
+    },
     /// Mission state machine transition.
     MissionState(String),
     /// Runtime report, separate from streamed model claims.
@@ -184,6 +201,7 @@ pub enum UiEvent {
     TaskRows(Value),
     /// Files changed on a candidate (+ branch/sha when known).
     ChangeSet {
+        base: String,
         files: Vec<String>,
         sha: Option<String>,
     },

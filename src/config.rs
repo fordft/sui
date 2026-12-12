@@ -115,6 +115,8 @@ pub struct ProfileCfg {
     pub kind: Option<String>,
     /// Name of the env var holding this profile's API key.
     pub key_env: Option<String>,
+    /// Legacy entries use the profile name. New OS keyring entries are scoped to the server.
+    pub keyring: Option<bool>,
     /// Inline key allowed only in user-owned (global/--config) files.
     pub api_key: Option<String>,
     pub prompt_cache_key: Option<String>,
@@ -318,6 +320,21 @@ enum Source {
     Default,
 }
 
+pub fn validate_setup_url(base: &str) -> Result<()> {
+    let url = reqwest::Url::parse(base)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || base.chars().any(char::is_whitespace)
+    {
+        bail!("use an HTTP(S) base URL without credentials, query or fragment");
+    }
+    Ok(())
+}
+
 fn norm_url(u: &str) -> String {
     u.trim().trim_end_matches('/').to_string()
 }
@@ -328,9 +345,26 @@ fn global_cfg_path() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|h| h.join(".config/sui/config.toml")))
 }
 
+fn config_error(path: &Path, text: &str, error: toml::de::Error) -> anyhow::Error {
+    let line = error
+        .span()
+        .and_then(|s| text.get(..s.start))
+        .map(|s| {
+            format!(
+                " near line {}",
+                s.bytes().filter(|b| *b == b'\n').count() + 1
+            )
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "Invalid settings in {}{line}. Check the TOML syntax and value types.",
+        path.display()
+    )
+}
+
 fn read_toml(p: &Path) -> Result<FileConfig> {
     let s = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-    toml::from_str(&s).with_context(|| format!("parse {}", p.display()))
+    toml::from_str(&s).map_err(|error| config_error(p, &s, error))
 }
 
 /// Reject removed executable-agent configuration before any native agent starts.
@@ -355,7 +389,7 @@ fn validate_native_sources(config_path: Option<&Path>, workspace: Option<&Path>)
             std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
         let doc: toml::Value = contents
             .parse()
-            .with_context(|| format!("parse {}", p.display()))?;
+            .map_err(|error| config_error(&p, &contents, error))?;
         if doc.get("agents").is_some() {
             bail!("ACP agents have been removed; remove [agents] from {} and use native [profiles.<name>] profiles", p.display());
         }
@@ -722,7 +756,15 @@ pub struct UiSettings {
     pub worker_profile: Option<String>,
     /// None = auditor uses the orchestrator profile.
     pub auditor_profile: Option<String>,
+    /// A role can use a different model without rewriting a shared account.
+    pub solo_model: Option<String>,
+    pub orchestrator_model: Option<String>,
+    pub worker_model: Option<String>,
+    pub auditor_model: Option<String>,
     pub worker_count: Option<usize>,
+    /// None selects Standard. Positive budgets opt into Persistent Mission.
+    pub persistent_minutes: Option<u64>,
+    pub mission_requests: Option<usize>,
     /// Reasoning display preference: "auto" | "hidden" | "expanded".
     pub reasoning: Option<String>,
     /// Mouse capture (clicks, wheel, drag-select + OSC52 copy).
@@ -740,81 +782,176 @@ pub(crate) fn global_config_path() -> Option<PathBuf> {
     global_path().ok()
 }
 
-fn global_path() -> Result<PathBuf> {
+pub(crate) fn global_path() -> Result<PathBuf> {
     global_cfg_path().context("no home dir")
 }
 
-/// Load the [ui] section of the global config (absent → defaults).
+/// Read settings before entering raw mode. Never echo a line of a
+/// credential-bearing file as part of a TOML diagnostic.
+pub fn read_ui() -> Result<UiSettings> {
+    let Some(path) = global_cfg_path().filter(|p| p.exists()) else {
+        return Ok(UiSettings::default());
+    };
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("Read {}", path.display()))?;
+    let doc: toml::Value = text
+        .parse()
+        .map_err(|e: toml::de::Error| config_error(&path, &text, e))?;
+    let Some(ui) = doc.get("ui") else {
+        return Ok(UiSettings::default());
+    };
+    ui.clone().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "Check [ui] in {}. A setting has an invalid type. No changes were made.",
+            path.display()
+        )
+    })
+}
+
 pub fn load_ui() -> UiSettings {
-    global_path()
-        .ok()
-        .filter(|p| p.exists())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| s.parse::<toml::Value>().ok())
-        .and_then(|v| v.get("ui")?.clone().try_into().ok())
-        .unwrap_or_default()
+    read_ui().unwrap_or_default()
 }
 
-/// Read+parse the config for rewriting. A missing file is a legitimate
-/// first write → empty table. A file that exists but does NOT parse is
-/// an error — overwriting would silently delete every other section,
-/// including persisted API keys.
-fn load_doc_for_write(p: &Path) -> Result<toml::Value> {
-    match std::fs::read_to_string(p) {
-        Ok(s) => s.parse::<toml::Value>().with_context(|| {
-            format!(
-                "config at {} does not parse — refusing to overwrite; fix or remove it manually",
-                p.display()
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(toml::Value::Table(toml::value::Table::new()))
+/// A missing saved folder must never redirect a new task to another checkout.
+pub fn ui_workspace(explicit: Option<PathBuf>, ui: &UiSettings) -> Result<PathBuf> {
+    let path = explicit
+        .or_else(|| {
+            ui.workspace.as_ref().map(|folder| {
+                folder
+                    .strip_prefix("~/")
+                    .and_then(|s| std::env::home_dir().map(|home| home.join(s)))
+                    .unwrap_or_else(|| PathBuf::from(folder))
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = path.canonicalize().with_context(|| {
+        format!(
+            "Cannot open {}. Use sui --workspace . settings to change your default folder.",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        dir.is_dir(),
+        "Expected a project folder. Use sui --workspace . settings to choose a folder."
+    );
+    Ok(dir)
+}
+
+/// Take the same short, process-wide lock for each reader-modifier-writer.
+/// The lock is a sibling because publication replaces the document inode.
+/// Readers see either complete version and never need to hold the lock.
+pub(crate) fn edit_user_file(
+    path: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            let target = path
+                .canonicalize()
+                .context("check the config symlink target")?;
+            anyhow::ensure!(
+                target.is_file(),
+                "user configuration must be a regular file"
+            );
+            target
         }
-        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
-    }
-}
-
-/// Write the [ui] section, preserving every other table in the file.
-pub fn save_ui(ui: &UiSettings) -> Result<()> {
-    let p = global_path()?;
-    let mut doc = load_doc_for_write(&p)?;
-    doc.as_table_mut()
-        .context("config root not a table")?
-        .insert(
-            "ui".into(),
-            toml::Value::try_from(ui).context("serialize ui settings")?,
-        );
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    write_private(&p, &toml::to_string_pretty(&doc)?)
-}
-
-/// Config files can hold an inline api_key — never write them
-/// world-readable. mode() covers creation; set_permissions tightens a
-/// pre-existing loose file (truncate alone keeps the old mode).
-fn write_private(p: &Path, contents: &str) -> Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+        Ok(meta) if !meta.is_file() => bail!("user configuration must be a regular file"),
+        Ok(_) => path.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e.into()),
+    };
+    let parent = target.parent().context("missing settings folder")?;
+    std::fs::create_dir_all(parent)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut f = o.open(p)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    let guard = options.open(parent.join(".sui-config.lock"))?;
+    anyhow::ensure!(guard.metadata()?.is_file(), "invalid settings lock");
+    let start = std::time::Instant::now();
+    loop {
+        match guard.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock)
+                if start.elapsed() < std::time::Duration::from_secs(2) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("Settings are being saved in another window. Try again.")
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
-    f.write_all(contents.as_bytes())?;
-    Ok(())
+    let mut doc = match std::fs::read_to_string(&target) {
+        Ok(text) => text.parse::<toml_edit::DocumentMut>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid TOML at {}, refusing to overwrite it. Check the file and try again.",
+                path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
+        Err(e) => return Err(e.into()),
+    };
+    edit(&mut doc)?;
+    crate::auth::write_secret(&target, doc.to_string().as_bytes())
 }
 
-/// Persist a profile's non-secret fields into [profiles.<name>] of the
-/// global config. `key_env` names the env var holding the key — the key
-/// itself is never written by this function.
+fn set_field(table: &mut dyn toml_edit::TableLike, key: &str, mut value: toml_edit::Item) {
+    // Preserve comments attached to edited values as well as untouched tables.
+    if let (Some(old), Some(new)) = (
+        table.get(key).and_then(|v| v.as_value()),
+        value.as_value_mut(),
+    ) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, value);
+}
+
+/// Apply just this window's changes to the latest file. The before image is
+/// session-local, so a resumed role or a command-line override isn't saved
+/// as a new default when the user changes an unrelated setting.
+pub(crate) fn save_ui_changes(previous: &UiSettings, current: &UiSettings) -> Result<()> {
+    patch_ui(&global_path()?, previous, current)
+}
+
+fn patch_ui(path: &Path, previous: &UiSettings, current: &UiSettings) -> Result<()> {
+    let old = toml_edit::ser::to_document(previous)?;
+    let new = toml_edit::ser::to_document(current)?;
+    edit_user_file(path, |doc| {
+        let table = doc
+            .entry("ui")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .context("Expected [ui] to be a table. Settings were not saved.")?;
+        for (key, item) in new.iter() {
+            if old
+                .get(key)
+                .is_none_or(|v| v.to_string() != item.to_string())
+            {
+                set_field(table, key, item.clone());
+            }
+        }
+        for (key, _) in old.iter() {
+            if !new.contains_key(key) {
+                table.remove(key);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn save_ui(ui: &UiSettings) -> Result<()> {
+    save_ui_changes(&read_ui()?, ui)
+}
+
+/// Update one provider. An explicit config-file credential is private.
+/// Account providers never carry an API key or a user-supplied endpoint.
 pub fn save_profile(
     name: &str,
     base_url: &str,
@@ -845,64 +982,112 @@ pub fn save_profile_at(
     api_key: Option<&str>,
     kind: Option<&str>,
 ) -> Result<()> {
-    let mut doc = load_doc_for_write(p)?;
-    let root = doc.as_table_mut().context("config root not a table")?;
-    let profs = root
-        .entry("profiles")
-        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
-    let entry = profs
-        .as_table_mut()
-        .context("profiles not a table")?
-        .entry(name)
-        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
-    let t = entry.as_table_mut().context("profile not a table")?;
-    // Account-backed kinds have no configured base_url or API key —
-    // write the kind and strip the chat-completions fields entirely so
-    // a stale endpoint can't shadow the OAuth backend.
+    let key = match api_key {
+        Some("") => ProfileKey::Clear,
+        Some(value) => ProfileKey::Inline(value),
+        None if key_env.is_some() => ProfileKey::Clear,
+        None => ProfileKey::Keep,
+    };
+    write_profile(p, name, base_url, model, key_env, key, kind)
+}
+
+/// Distinguish editing just the model from consciously changing the source of a key.
+pub(crate) enum ProfileKey<'a> {
+    /// Do not replace an existing profile if it appeared since discovery.
+    Create(Option<&'a str>),
+    /// Edit a model without moving or replacing the original credential.
+    KeepForServer,
+    Keep,
+    Inline(&'a str),
+    Keyring,
+    Clear,
+}
+
+pub(crate) fn write_profile(
+    p: &Path,
+    name: &str,
+    base_url: &str,
+    model: &str,
+    key_env: Option<&str>,
+    key: ProfileKey<'_>,
+    kind: Option<&str>,
+) -> Result<()> {
     let transport = Transport::from_kind(kind)?;
-    if transport.is_account() {
-        let k = kind.context("account transport requires kind")?;
-        t.insert("kind".into(), toml::Value::String(k.to_string()));
-        t.insert("model".into(), toml::Value::String(model.to_string()));
-        t.remove("base_url");
-        t.remove("key_env");
-        t.remove("api_key");
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+    edit_user_file(p, |doc| {
+        let profiles = doc
+            .entry("profiles")
+            .or_insert_with(|| {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                toml_edit::Item::Table(table)
+            })
+            .as_table_like_mut()
+            .context("profiles not a table")?;
+        let new_profile = !profiles.contains_key(name);
+        if new_profile {
+            profiles.insert(name, toml_edit::table());
         }
-        return write_private(p, &toml::to_string_pretty(&doc)?);
-    }
-    match kind {
-        Some(k) => {
-            Transport::from_kind(Some(k))?;
-            t.insert("kind".into(), toml::Value::String(k.into()));
-        }
-        None => {
+        let t = profiles
+            .get_mut(name)
+            .and_then(|p| p.as_table_like_mut())
+            .context("profile not a table")?;
+        let old_transport = Transport::from_kind(t.get("kind").and_then(|v| v.as_str())).ok();
+        let changed_endpoint = new_profile
+            || old_transport.is_none_or(|old| {
+                old.resolve_url(t.get("base_url").and_then(|v| v.as_str())) != norm_url(base_url)
+            });
+        let key = match key {
+            ProfileKey::Create(_) if !new_profile => {
+                bail!("That profile name is in use. Choose a different name or edit the existing provider.")
+            }
+            ProfileKey::Create(Some(value)) => ProfileKey::Inline(value),
+            ProfileKey::Create(None) => ProfileKey::Clear,
+            ProfileKey::KeepForServer => {
+                if changed_endpoint || old_transport != Some(transport) || transport.is_account() {
+                    bail!("This provider changed. Reopen it to check the server before saving.");
+                }
+                set_field(t, "model", toml_edit::value(model));
+                return Ok(());
+            }
+            other => other,
+        };
+        if let Some(k) = kind {
+            set_field(t, "kind", toml_edit::value(k));
+        } else {
             t.remove("kind");
         }
-    }
-    t.insert("base_url".into(), toml::Value::String(base_url.to_string()));
-    t.insert("model".into(), toml::Value::String(model.to_string()));
-    match key_env {
-        Some(k) => {
-            t.insert("key_env".into(), toml::Value::String(k.to_string()));
-            if api_key.is_none() {
+        set_field(t, "model", toml_edit::value(model));
+        if transport.is_account() {
+            for k in ["base_url", "key_env", "api_key", "keyring"] {
+                t.remove(k);
+            }
+            return Ok(());
+        }
+        set_field(t, "base_url", toml_edit::value(base_url));
+        if let Some(env) = key_env {
+            set_field(t, "key_env", toml_edit::value(env));
+        } else {
+            t.remove("key_env");
+        }
+        // Never inherit a credential from a different service, including
+        // keyring entries left over from a previously deleted profile.
+        match key {
+            ProfileKey::Keep if !changed_endpoint => {}
+            ProfileKey::Inline(value) => {
+                set_field(t, "keyring", toml_edit::value(false));
+                set_field(t, "api_key", toml_edit::value(value));
+            }
+            _ => {
+                set_field(
+                    t,
+                    "keyring",
+                    toml_edit::value(matches!(key, ProfileKey::Keyring)),
+                );
                 t.remove("api_key");
             }
         }
-        None => {
-            t.remove("key_env");
-        }
-    }
-    // explicit user choice (Config file store): keep the key in the profile
-    // so it survives restarts — the only durable path on headless boxes
-    if let Some(k) = api_key {
-        t.insert("api_key".into(), toml::Value::String(k.to_string()));
-    }
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    write_private(p, &toml::to_string_pretty(&doc)?)
+        Ok(())
+    })
 }
 
 fn unix_ts() -> u64 {
@@ -915,6 +1100,34 @@ fn unix_ts() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_keys_do_not_move_to_new_servers_or_reappear_after_clear() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let home = crate::test_http::AuthHome::new();
+        let path = home.path.join("config.toml");
+        let url = "https://api.openai.com/v1";
+        let other = "http://localhost:11434/v1";
+        std::fs::write(&path, "[profiles.work]\napi_key = 'old-secret'\n").unwrap();
+        let read = || {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .parse::<toml::Value>()
+                .unwrap()
+        };
+        write_profile(&path, "work", url, "new", None, ProfileKey::Keep, None).unwrap();
+        assert_eq!(
+            read()["profiles"]["work"]["api_key"].as_str(),
+            Some("old-secret")
+        );
+        write_profile(&path, "work", other, "new", None, ProfileKey::Keep, None).unwrap();
+        assert!(read()["profiles"]["work"].get("api_key").is_none());
+        assert_eq!(read()["profiles"]["work"]["keyring"].as_bool(), Some(false));
+        write_profile(&path, "work", other, "new", None, ProfileKey::Keyring, None).unwrap();
+        assert_eq!(read()["profiles"]["work"]["keyring"].as_bool(), Some(true));
+        write_profile(&path, "work", other, "new", None, ProfileKey::Clear, None).unwrap();
+        assert_eq!(read()["profiles"]["work"]["keyring"].as_bool(), Some(false));
+    }
 
     #[test]
     fn removed_native_profiles_are_rejected_without_rewriting_configuration() {
@@ -969,6 +1182,70 @@ mod tests {
             let saved = &saved["account"];
             assert!(saved.base_url.is_none() && saved.api_key.is_none() && saved.key_env.is_none());
         }
+    }
+
+    #[test]
+    fn concurrent_windows_merge_only_changed_fields_and_keep_comments() {
+        let dir = std::env::temp_dir().join(format!("sui-settings-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let source = "# My config\n[ui]\ntheme = 'dark' # keep this\nfuture_option = 1\n\n[profiles.chat]\nmodel = 'basic'\napi_key = 'preserve' # personal\n\n[mcp.notes]\ncommand = '/my/tool'\n";
+        std::fs::write(&path, source).unwrap();
+        let initial = UiSettings {
+            theme: Some("dark".into()),
+            ..Default::default()
+        };
+        let mut first = initial.clone();
+        let mut second = initial.clone();
+        first.theme = Some("slime".into());
+        second.worker_count = Some(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| patch_ui(&path, &initial, &first).unwrap());
+            scope.spawn(|| patch_ui(&path, &initial, &second).unwrap());
+            scope.spawn(|| {
+                save_profile_at(
+                    &path,
+                    "other",
+                    "http://localhost:9999",
+                    "example",
+                    None,
+                    None,
+                    Some("ollama"),
+                )
+                .unwrap()
+            });
+        });
+        let contents = std::fs::read_to_string(&path).unwrap();
+        for text in ["# My config", "# keep this", "# personal", "[mcp.notes]"] {
+            assert!(contents.contains(text), "Keep {text}");
+        }
+        let saved: toml::Value = contents.parse().unwrap();
+        assert_eq!(saved["ui"]["worker_count"].as_integer(), Some(3));
+        assert_eq!(saved["ui"]["theme"].as_str(), Some("slime"));
+        assert_eq!(saved["ui"]["future_option"].as_integer(), Some(1));
+        assert_eq!(
+            saved["profiles"]["other"]["model"].as_str(),
+            Some("example")
+        );
+        assert_eq!(
+            saved["profiles"]["chat"]["api_key"].as_str(),
+            Some("preserve")
+        );
+        let mut cleared = second.clone();
+        cleared.worker_count = None;
+        patch_ui(&path, &second, &cleared).unwrap();
+        let doc: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(doc["ui"].get("worker_count").is_none());
+        assert_eq!(doc["ui"]["theme"].as_str(), Some("slime"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -15,6 +15,30 @@
     try { await window.sui.command({ type: 'review_mission', request: id, directory, ...($('review-worktree').value ? { worktree: $('review-worktree').value } : {}), ...extra }); }
     catch (error) { if (pending === id) { clearTimeout(timer); $('review-status').textContent = error.message; } }
   }
+  // Keep the original unified diff selectable. Group adjacent lines so
+  // large added files take only a handful of DOM nodes.
+  function renderDiff(text) {
+    const output = $('review-content');
+    if (!text) { output.textContent = 'No text diff (the file may be binary).'; return; }
+    const fragment = document.createDocumentFragment();
+    let part = '', last = '', header = text.startsWith('diff --git ');
+    for (const line of text.split(/(?<=\n)/)) {
+      if (line.startsWith('diff --git ')) header = true;
+      if (line.startsWith('@@ ')) header = false;
+      const type = header ? 'diff-header' : line.startsWith('@@ ') ? 'diff-hunk'
+        : line[0] === '+' ? 'diff-added' : line[0] === '-' ? 'diff-removed' : '';
+      if (type !== last && part) {
+        if (fragment.childElementCount >= 2000) { output.textContent = text; return; }
+        fragment.append(node('span', part, last));
+        part = '';
+      }
+      part += line;
+      last = type;
+    }
+    fragment.append(node('span', part, last));
+    output.replaceChildren(fragment);
+  }
+
   function event(value) {
     if (value.type !== 'mission_review' || value.request !== pending || !$('mission-review').open) return;
     clearTimeout(timer);
@@ -22,9 +46,9 @@
     const data = value.data;
     if (Object.hasOwn(data, 'diff')) {
       $('review-status').textContent = `${data.file}${data.worktree ? ` · Current worktree: ${data.worktree} · Not an accepted result` : ''}${data.truncated ? ' · Diff truncated at 128 KiB; inspect the branch for the complete diff.' : ''}`;
-      $('review-content').textContent = data.diff || 'No text diff (the file may be binary).';
+      renderDiff(data.diff);
     } else if (data.agent) {
-      $('review-status').textContent = `${data.agent}${data.omitted ? ` · ${data.omitted} earlier entries omitted; full record in the run journal.` : ''}`;
+      $('review-status').textContent = `${data.agent}${data.earlier_bytes ? ' · Showing the last 8 MiB of the journal' : ''}${data.omitted ? ` · ${data.omitted} earlier entries omitted; full record in the run journal.` : ''}`;
       $('review-content').textContent = data.entries.map(row => `${row.kind}\n${row.text}`).join('\n\n');
     } else {
       $('review-worktree').replaceChildren(...(data.worktrees || []).map(name => new Option(name, name)));
@@ -40,16 +64,21 @@
   }
   function live(root) {
     const details = node('details', '', 'worker-review');
+    const summary = node('summary', 'Inspect agent activity');
+    const latest = node('span', '', 'mission-latest');
+    summary.append(latest);
     const select = document.createElement('select'); select.setAttribute('aria-label', 'Agent activity');
     const output = node('pre', '', 'review-text');
-    details.append(node('summary', 'Inspect agent activity'), select, output); root.append(details);
+    details.append(summary, select, output); root.append(details);
     const agents = new Map(); let queued = false, omittedAgents = false;
     function render() {
       queued = false;
       const row = agents.get(select.value);
-      output.textContent = row ? row.text + (row.omitted ? `\n… ${row.omitted} characters omitted; open the recorded agent journal after the run.` : '') + (omittedAgents ? '\nAdditional agents omitted from this live view.' : '') : 'Waiting for agent activity…';
+      const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 48;
+      output.textContent = row ? (row.omitted ? `… ${row.omitted} earlier characters omitted. Open the journal for the complete record.\n` : '') + row.text + (omittedAgents ? '\nAdditional agents omitted from this live view.' : '') : 'Waiting for agent activity…';
+      if (follow) output.scrollTop = output.scrollHeight;
     }
-    select.addEventListener('change', render); details.addEventListener('toggle', render);
+    select.addEventListener('change', () => { render(); output.scrollTop = output.scrollHeight; }); details.addEventListener('toggle', render);
     return value => {
       if (!value.agent) return;
       let text;
@@ -58,13 +87,21 @@
       else if (value.type === 'tool_done') text = `\n${value.name}: ${value.status} · exit ${value.exit ?? 'unknown'}\n${value.result || ''}${value.truncated || value.dropped ? '\n[tool output truncated]' : ''}\n`;
       else if (value.type === 'phase' || value.type === 'error') text = `\n${value.text || value.message}\n`;
       else return;
+      if (value.type === 'tool_start' || value.type === 'phase') {
+        latest.textContent = [value.agent, value.summary || value.text].join(' · ').slice(0, 200);
+      }
       if (!agents.has(value.agent)) {
-        if (agents.size >= 16) { omittedAgents = true; return; }
+        if (agents.size >= 32) { omittedAgents = true; latest.textContent = 'Additional agents omitted from this live view.'; return; }
         agents.set(value.agent, { text: '', omitted: 0 }); select.add(new Option(value.agent, value.agent));
       }
       const row = agents.get(value.agent);
-      const remaining = Math.max(0, 65536 - row.text.length);
-      row.text += String(text).slice(0, remaining); row.omitted += Math.max(0, String(text).length - remaining);
+      row.text += String(text);
+      if (row.text.length > 65536) {
+        let start = row.text.length - 49152;
+        if (/[\uDC00-\uDFFF]/.test(row.text[start])) start++;
+        row.omitted += start;
+        row.text = row.text.slice(start);
+      }
       if (details.open && !queued) { queued = true; requestAnimationFrame(render); }
     };
   }

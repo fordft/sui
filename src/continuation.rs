@@ -108,7 +108,7 @@ pub fn last_mission_task(events: &[Value]) -> &str {
             Some("task")
                 if e["data"]["mode"]
                     .as_str()
-                    .is_some_and(|m| m.starts_with("mission-")) =>
+                    .is_some_and(|m| m.starts_with("mission-") && m != "mission-resume") =>
             {
                 e["data"]["task"].as_str()
             }
@@ -121,7 +121,11 @@ pub fn last_mission_task(events: &[Value]) -> &str {
 pub fn mission_results(events: &[Value]) -> Vec<Value> {
     let mut results = Vec::new();
     for event in events {
-        if event["type"] == "mission_result" {
+        if event["type"] == "mission_checkpoint" || event["type"] == "mission_result" {
+            // A crash may leave only the start record. A terminal result
+            // supersedes it, including when handed off to another profile.
+            let dir = &event["data"]["run_dir"];
+            results.retain(|r: &Value| r["run_dir"] != *dir);
             results.push(event["data"].clone());
         }
         if event["type"] == "conversation_handoff" {

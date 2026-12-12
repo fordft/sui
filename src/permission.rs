@@ -10,6 +10,7 @@ use crate::events::{GateChoice, PermissionScope, Sink, UiEvent};
 /// With `set_ui`, prompts become modal events: the UI decides.
 pub struct Gate {
     auto: bool,
+    unattended: bool,
     session_allow: bool,
     /// Shared session-scoped approval flag (TUI): 'a' raises it, the
     /// Ask/Auto toggle clears it — revocation reaches the live gate
@@ -24,12 +25,20 @@ impl Gate {
     pub fn new(auto: bool) -> Self {
         Self {
             auto,
+            unattended: false,
             session_allow: false,
             session: None,
             sink: None,
             cancel: None,
             seq: 0,
         }
+    }
+
+    /// A background mission cannot pause its deadline waiting for stdin.
+    /// A wired UI can still answer independent permission prompts.
+    pub fn unattended(mut self, enabled: bool) -> Self {
+        self.unattended = enabled;
+        self
     }
 
     /// Interactive mode: decisions arrive via UiEvent::Permission replies.
@@ -155,6 +164,9 @@ impl Gate {
                 }
             }
         }
+        if self.unattended {
+            return GateChoice::Deny;
+        }
         eprint!("» allow {summary}? [y/n/a] ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
@@ -163,7 +175,8 @@ impl Gate {
             Ok(_) => {}
         }
         match line.trim().to_lowercase().as_str() {
-            "y" | "yes" | "" => GateChoice::Once, // empty = yes, single-keystroke flow
+            "y" | "yes" => GateChoice::Once,
+            "" if !surface => GateChoice::Once,
             "a" | "all" => {
                 if !surface {
                     self.session_allow = true;

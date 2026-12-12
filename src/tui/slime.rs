@@ -140,18 +140,6 @@ pub fn working_phrase(ms: u64) -> &'static str {
     WORKING[(ms / 3000) as usize % WORKING.len()]
 }
 
-pub const TIPS: [&str; 5] = [
-    "Ask Sui to build, fix, or investigate…",
-    "Try: \"find why the tests are flaky\"",
-    "Try: \"add a --json flag to the cli\"",
-    "Ctrl+P opens the command palette",
-    "Switch to Mission from Ctrl+P for big jobs",
-];
-
-pub fn tip(ms: u64) -> &'static str {
-    TIPS[(ms / 5000) as usize % TIPS.len()]
-}
-
 /// Blend two RGB colors; non-RGB inputs (terminal theme) stay unchanged.
 pub fn lerp(a: Color, b: Color, t: f32) -> Color {
     match (a, b) {

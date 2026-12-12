@@ -34,6 +34,7 @@ fn app() -> App {
             base_url: Some("http://127.0.0.1:1/v1".into()),
             model: Some("m".into()),
             kind: None,
+            keyring: None,
             key_env: None,
             api_key: None,
             prompt_cache_key: None,

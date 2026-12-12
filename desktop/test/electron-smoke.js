@@ -10,7 +10,7 @@ const { createHash } = require('node:crypto');
 const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'sui-desktop-smoke-'));
 app.setPath('userData', tempHome);
 process.env.SUI_HOME = tempHome;
-fs.writeFileSync(path.join(tempHome, 'config.toml'), '[profiles.test]\nkind = "ollama"\nmodel = "test-model"\n[profiles.reasoning]\nkind = "openai-responses"\nmodel = "gpt-6.1-sol"\n[profiles.alternative]\nkind = "ollama"\nmodel = "other-model"\n', { mode: 0o600 });
+fs.writeFileSync(path.join(tempHome, 'config.toml'), '[mcp.docs]\nurl="https://example.invalid/mcp"\ntools=["lookup"]\n[profiles.test]\nkind = "ollama"\nmodel = "test-model"\n[profiles.reasoning]\nkind = "openai-responses"\nmodel = "gpt-6.1-sol"\n[profiles.alternative]\nkind = "ollama"\nmodel = "other-model"\n', { mode: 0o600 });
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'sui-desktop-workspace-'));
 let pickerCalls = 0;
 dialog.showOpenDialog = async (_window, options) => {
@@ -56,6 +56,10 @@ ipcMain.handle = (channel, handler) => originalHandle(channel, async (event, ...
       if (command.type === 'run_mission') {
         view.send('sui:event', { type: 'mission_started', run: command.run });
         view.send('sui:event', { type: 'mission_state', state: 'Working' });
+        view.send('sui:event', { type: 'mission_progress', run: command.run, completed: 1, total: 2, used: 18, limit: 200, seconds: 86400, repairs: 1 });
+        view.send('sui:event', { type: 'task_rows', rows: [{id:'a', status:'ok', objective:'Page'}, {id:'b',status:'working', objective:'Test <b>untrusted</b>'}] });
+        view.send('sui:event', { type: 'mission_check', run: command.run, command: 'npm test', ok: true, elapsed_ms: 26 });
+        for (const stage of ['audit', 'review']) view.send('sui:event', {type: 'audit_result', result:{stage,verdict:'PASS'}});
         view.send('sui:event', { type: 'delta', run: command.run, agent: 'w-a', text: 'First worker' });
         view.send('sui:event', { type: 'delta', run: command.run, agent: 'w-b', text: 'Second worker' });
         view.send('sui:event', { type: 'mission_result', run: command.run, outcome: 'accepted', branch: 'sui-mission-fixture', accepted_sha: 'fixture-sha', run_dir: '/fixture/run' });
@@ -120,8 +124,14 @@ async function run() {
     for (let n = 0; n < 100; n++) { if (await ui('document.getElementById("connect-dialog").open')) break; await pause(30); }
     const ready = await win.webContents.executeJavaScript('document.getElementById("connect-dialog").open && !!window.sui');
     assert.equal(ready, true, 'connection form is visible and preload bridge works');
+    assert.equal(await ui('formTarget().kind'), 'local', 'first launch starts on this computer');
+    assert.match(await ui('$("connect-next").textContent'), /folder/);
+    await ui('$("close-dialog").click(); $("open-appearance").click(); $("settings-connect").click()');
+    assert.equal(await ui('$("connect-dialog").open && !$("appearance-dialog").open'), true);
+    await ui('$("connect-dialog").requestClose()');
+    assert.equal(await ui('$("appearance-dialog").open && document.activeElement.id === "settings-connect"'), true);
+    await ui('$("settings-connect").click()');
     await win.webContents.executeJavaScript(`{
-      document.querySelector('input[name="kind"][value="local"]').click();
       document.getElementById('browse-workspace').click();
     }`);
     for (let n = 0; n < 100 && !pickerCalls; n++) await pause(30);
@@ -133,6 +143,12 @@ async function run() {
       if (await ui('document.getElementById("workspace").value') === workspace) break;
       await pause(30);
     }
+    await ui('$("show-model-setup").click()');
+    await pause(60);
+    assert.equal(await ui('document.querySelectorAll("dialog[open]").length === 1 && $("provider-dialog").open'), true, 'provider is a page, never a second stacked dialog');
+    await ui('$("model-key").value="discard-me"; $("provider-back").click()');
+    assert.equal(await ui('$("model-key").value'), '', 'going back clears secrets');
+    assert.equal(await ui('document.querySelectorAll("dialog[open]").length === 1 && $("connect-dialog").open'), true);
     assert.equal(pickerCalls, 2, 'local workspace uses the native folder chooser');
     assert.equal(await ui('document.getElementById("workspace").value'), workspace);
     await ui(`{
@@ -147,14 +163,70 @@ async function run() {
     assert.equal(await win.webContents.executeJavaScript('document.getElementById("connection-pill").textContent'), 'Local', 'local SUI bridge connected');
     assert.equal(await ui('document.getElementById("composer-model").textContent'), 'test-model', 'the connected model is visible beside the draft');
     assert.equal(await ui('document.getElementById("composer-reasoning").disabled'), true, 'unknown models keep provider default');
+    const onlyDialog = id => ui(`document.querySelectorAll("dialog[open]").length === 1 && $("${id}").open`);
+    await ui('$("message").value="Do not send"; $("open-appearance").click()');
+    assert.equal(await onlyDialog('appearance-dialog'), true);
+    assert.equal(await ui('$("settings-model-name").textContent'), 'test-model');
+    assert.equal(await ui('$("settings-effort").classList.contains("hidden") && $("reasoning-field").classList.contains("hidden")'), true);
+    await ui('$("settings-model").click()');
+    assert.equal(await onlyDialog('model-dialog'), true);
+    for (let n = 0; n < 100 && await ui('$("add-model-provider").disabled'); n++) await pause(30);
+    const setupRun = await ui('state.hello.run_id');
+    await ui('$("configure-model").focus(); $("configure-model").click()');
+    assert.equal(await onlyDialog('provider-dialog'), true);
+    assert.equal(await ui('$("setup-profile").value'), 'test');
+    assert.equal(await ui('sameProviderServer()'), true);
+    await ui('$("model-url").value="http://localhost:11435/v1"; updateProviderForm()');
+    assert.equal(await ui('sameProviderServer()'), false);
+    await ui('$("provider-back").click()');
+    assert.equal(await onlyDialog('model-dialog'), true);
+    assert.equal(await ui('document.activeElement.id'), 'configure-model');
+    await ui('$("model-filter").value="other"; $("model-filter").dispatchEvent(new Event("input")); $("add-model-provider").focus(); $("add-model-provider").click()');
+    assert.equal(await onlyDialog('provider-dialog'), true);
+    assert.equal(await ui('$("provider-back").getAttribute("aria-label")'), 'Back to models');
+    await pause(80);
+    await ui('$("model-key").value="discard-me"; $("provider-dialog").requestClose()');
+    assert.equal(await onlyDialog('model-dialog'), true);
+    assert.equal(await ui('$("model-key").value'), '');
+    assert.equal(await ui('$("model-filter").value'), 'other');
+    assert.equal(await ui('document.activeElement.id'), 'add-model-provider');
+    await ui('$("add-model-provider").click(); $("model-kind").value="ollama"; changeProvider(); $("model-id").value="local-mode"; $("setup-profile").value="test"; updateProviderForm()');
+    assert.equal(await ui('$("save-model").disabled'), true, 'adding cannot replace a known profile');
+    await ui('$("setup-profile").value="new-local"; updateProviderForm(); $("save-model").click()');
+    for (let n = 0; n < 100 && !await ui('$("model-dialog").open && !!state.profiles?.some(p => p.profile === "new-local")'); n++) await pause(30);
+    assert.equal(await onlyDialog('model-dialog'), true);
+    assert.equal(await ui('$("model-filter").value'), 'new-local');
+    assert.match(await ui('$("model-options").textContent'), /local-mode/);
+    assert.equal(await ui('state.hello.run_id'), setupRun, 'adding an account does not switch models');
+    await ui('$("model-dialog").requestClose()');
+    assert.equal(await onlyDialog('appearance-dialog'), true);
+    assert.equal(await ui('document.activeElement.id'), 'settings-model');
+    await ui('$("tab-chat").dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowDown", bubbles:true}))');
+    assert.equal(await ui('document.activeElement.id'), 'tab-access');
+    assert.equal(await ui('document.querySelector("[name=settings-approval]:checked").value'), 'ask');
+    assert.equal(await ui('$("message").value'), 'Do not send');
+    await ui('$("settings-mcp").click()');
+    assert.equal(await ui('$("mcp-dialog").open'), true);
+    assert.match(await ui('$("mcp-servers").textContent'), /docsStreamable HTTP · Ask first · 30slookup/);
+    assert.equal(await ui('$("mcp-servers").textContent.includes("example.invalid")'), false);
+    for (const expected of [true, false]) {
+      await ui('$("mcp-servers").querySelector("button").click()');
+      for (let n = 0; n < 80 && await ui('state.hello.mcp[0].paused') !== expected; n++) await pause(30);
+      assert.equal(await ui('state.hello.mcp[0].paused'), expected);
+    }
+    await ui('$("mcp-done").click()');
+    assert.equal(await onlyDialog('appearance-dialog'), true);
+    assert.equal(await ui('document.activeElement.id'), 'settings-mcp');
     const modeRun = await ui('state.hello.run_id');
-    await ui('document.getElementById("composer-mode").value = "auto-edits"; document.getElementById("composer-mode").dispatchEvent(new Event("change"))');
+    await ui('document.querySelector("[name=settings-approval][value=auto-edits]").click()');
     for (let n = 0; n < 100; n++) {
       if (await ui('state.hello.approval === "auto-edits" && !state.settingsPending')) break;
       await pause(30);
     }
     assert.equal(await ui('state.hello.approval'), 'auto-edits');
     assert.equal(await ui('state.hello.run_id'), modeRun, 'mode applies to the current chat');
+    assert.equal(await ui('$("composer-mode").value'), 'auto-edits');
+    await ui('$("done-appearance").click()');
     const originalRun = await ui('state.hello.run_id');
     await ui('document.getElementById("message").value = "Reasoning draft"; switchModel({ ...state.target, profile: "reasoning" })');
     for (let n = 0; n < 100; n++) {
@@ -163,6 +235,20 @@ async function run() {
     }
     assert.equal(await ui('document.getElementById("composer-reasoning").disabled'), false);
     const reasoningRun = await ui('state.hello.run_id');
+    await ui('$("choose-model").click()');
+    for (let n = 0; n < 100 && await ui('$("configure-model").disabled'); n++) await pause(30);
+    await ui('$("configure-model").click()');
+    assert.equal(await onlyDialog('provider-dialog'), true);
+    assert.equal(await ui('$("model-key").value'), '');
+    assert.match(await ui('$("model-key").placeholder'), /keep the saved key/);
+    assert.equal(await ui('$("save-model").disabled'), false);
+    await ui('$("save-model").click()');
+    for (let n = 0; n < 100 && !await ui('$("model-dialog").open && !!state.profiles?.length'); n++) await pause(30);
+    assert.equal(await onlyDialog('model-dialog'), true);
+    assert.equal(await ui('state.hello.run_id'), reasoningRun);
+    assert.equal(await ui('document.querySelector(".model-option[aria-current=true]")'), null, 'reselecting the edited profile will reload credentials');
+    await ui('$("close-model-picker").click()');
+    assert.equal(await ui('document.querySelectorAll("dialog[open]").length'), 0);
     await ui('document.getElementById("composer-reasoning").value = "medium"; document.getElementById("composer-reasoning").dispatchEvent(new Event("change"))');
     for (let n = 0; n < 100; n++) {
       if (await ui('state.hello?.reasoning_effort === "medium" && !connectionBusy')) break;
@@ -235,7 +321,7 @@ async function run() {
     assert.equal(await ui('document.getElementById("project-count").textContent'), '1');
     await ui('window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: SuiUI.platform !== "darwin", metaKey: SuiUI.platform === "darwin", bubbles: true }))');
     assert.equal(await ui('document.activeElement.id'), 'project-filter', 'project search shortcut focuses the search');
-    await ui('document.getElementById("sb-appearance").click(); document.querySelector(\'input[name="motion"][value="off"]\').click(); document.getElementById("appearance-dialog").close(); document.getElementById("project-filter").blur()');
+    await ui('document.getElementById("sb-appearance").click(); $("tab-display").click(); document.querySelector(\'input[name="motion"][value="off"]\').click(); document.getElementById("appearance-dialog").close(); document.getElementById("project-filter").blur()');
     if (process.env.SUI_DESKTOP_SCREENSHOT) {
       await pause(200);
       fs.writeFileSync(path.resolve(process.env.SUI_DESKTOP_SCREENSHOT).replace(/\.png$/, '-welcome.png'), (await win.capturePage()).toPNG());
@@ -304,27 +390,28 @@ async function run() {
     // The guest page is a native view above the renderer: it must step aside for
     // dialogs and leave with its panel, then come back.
     const attached = () => win.contentView.children.some(view => view.webContents);
-    assert.equal(attached(), true);
+    const waitAttached = async (expected, reason) => {
+      for (let n = 0; n < 100 && attached() !== expected; n++) await pause(30);
+      assert.equal(attached(), expected, reason);
+    };
+    await waitAttached(true, 'native preview opened');
     await ui('document.getElementById("sb-appearance").click()');
-    await pause(150);
-    assert.equal(attached(), false, 'preview hides while a dialog is open');
+    await waitAttached(false, 'preview hides while a dialog is open');
+    await ui('$("tab-display").click()');
     assert.equal(await ui('document.getElementById("pet-on").checked'), true, 'appearance reflects the visible companion');
     if (process.env.SUI_DESKTOP_SCREENSHOT) {
       fs.writeFileSync(path.resolve(process.env.SUI_DESKTOP_SCREENSHOT).replace(/\.png$/, '-appearance.png'), (await win.capturePage()).toPNG());
     }
     await ui('document.querySelector(\'input[name="theme"][value="dark"]\').click(); document.getElementById("appearance-dialog").close()');
-    await pause(150);
-    assert.equal(attached(), true, 'preview returns when the dialog closes');
+    await waitAttached(true, 'preview returns when the dialog closes');
     assert.equal(await ui('document.documentElement.dataset.theme'), 'dark', 'theme choice applies');
     await ui('document.getElementById("toggle-preview").click()');
-    await pause(150);
-    assert.equal(attached(), false, 'closing the panel detaches the native view');
+    await waitAttached(false, 'closing the panel detaches the native view');
     if (process.env.SUI_DESKTOP_SCREENSHOT) {
       fs.writeFileSync(path.resolve(process.env.SUI_DESKTOP_SCREENSHOT).replace(/\.png$/, '-dark.png'), (await win.capturePage()).toPNG());
     }
     await ui('document.getElementById("toggle-preview").click()');
-    await pause(300);
-    assert.equal(attached(), true, 'reopening the panel brings it back');
+    await waitAttached(true, 'reopening the panel brings it back');
     assert.equal(await ui('document.querySelectorAll(".pet").length'), 1, 'the companion is on stage');
     await ui('appendMessage("user", "Please review this page")');
     await pause(100);
@@ -356,6 +443,19 @@ async function run() {
     assert.equal(await ui('document.getElementById("composer-model").getBoundingClientRect().width > 0'), true, 'the model remains visible in a small window');
     assert.equal(await ui('document.getElementById("send").getBoundingClientRect().right <= innerWidth'), true, 'the send control stays inside the window');
     assert.equal(await ui('document.getElementById("send").getBoundingClientRect().right <= document.querySelector(".chat").getBoundingClientRect().right'), true, 'the preview never covers Send in a narrow chat pane');
+    await ui('$("open-appearance").click()');
+    for (const tab of ['chat', 'access', 'display', 'pet']) {
+      await ui(`$("tab-${tab}").click()`);
+      assert.equal(await ui(`document.querySelectorAll(".settings-section:not(.hidden)").length === 1
+        && document.querySelector(".settings-content").scrollWidth <= document.querySelector(".settings-content").clientWidth
+        && $("done-appearance").getBoundingClientRect().bottom <= innerHeight`), true, tab + ' fits in the smallest window');
+    }
+    await ui('$("tab-chat").click(); $("settings-execution").value="mission"; $("settings-execution").dispatchEvent(new Event("change")); $("settings-options").click()');
+    assert.equal(await onlyDialog('mission-settings'), true);
+    assert.equal(await ui('$("mission-more").open'), false, 'advanced settings start collapsed');
+    await ui('$("mission-cancel").click()');
+    assert.equal(await onlyDialog('appearance-dialog'), true);
+    await ui('$("done-appearance").click()');
     fixtureMission = true;
     await ui('clearAnnotation(); setMissionInfo({ ready: true, profiles: [{name:"fixture-role", model:"fixture"}] }); document.getElementById("composer-execution").value="mission"; document.getElementById("composer-execution").dispatchEvent(new Event("change"))');
     await ui('document.getElementById("message").value="Discuss first"; document.getElementById("message").dispatchEvent(new Event("input")); document.getElementById("message").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))');
@@ -363,15 +463,27 @@ async function run() {
     for (let n = 0; n < 100 && await ui('state.activeRun !== null'); n++) await pause(30);
     assert.equal(missionCommands[0].type, 'send'); assert.equal(missionCommands[0].mode, 'mission', 'Mission Enter chats');
     // Refresh metadata for the UI-only committed-repository fixture.
-    await ui('setMissionInfo({ ready: true, profiles: [{name:"fixture-role", model:"fixture"}] }); document.getElementById("mission-options").open=true; document.getElementById("mission-worker").value="fixture-role"; document.getElementById("mission-workers").value="2"');
-    assert.equal(await ui('document.documentElement.scrollWidth <= innerWidth'), true, 'Mission options fit the minimum width');
+    await ui('setMissionInfo({ ready: true, profiles: [{name:"fixture-role", model:"fixture"}] }); document.getElementById("mission-options").click(); document.getElementById("mission-worker").value="fixture-role"; document.getElementById("mission-workers").value="2"; $("mission-duration").value="1440"; $("mission-duration").dispatchEvent(new Event("change")); $("mission-requests").value="200"; $("mission-acceptance").value="npm test\\nnpm run build"');
+    assert.equal(await ui('document.documentElement.scrollWidth <= innerWidth && $("mission-settings").open && $("mission-settings").scrollWidth <= $("mission-settings").clientWidth && $("mission-apply").getBoundingClientRect().bottom <= innerHeight'), true, 'Mission options fit the minimum width');
+    if (process.env.SUI_DESKTOP_SCREENSHOT) { await pause(400); fs.writeFileSync(path.resolve(process.env.SUI_DESKTOP_SCREENSHOT).replace(/\.png$/, '-mission-config.png'), (await win.capturePage()).toPNG()); }
+    await ui('$("mission-apply").click()');
+    assert.equal(await ui('$("mission-settings").open'), false);
+    assert.match(await ui('$("mission-summary").textContent'), /24h/);
     for (let n = 0; n < 100 && await ui('state.missionInfoPending'); n++) await pause(30);
     await ui('document.getElementById("message").value="Goal B"; document.getElementById("message").dispatchEvent(new Event("input")); document.getElementById("run-mission").click()');
     for (let n = 0; n < 100 && missionCommands.length < 2; n++) await pause(30);
     for (let n = 0; n < 100 && await ui('state.activeRun !== null'); n++) await pause(30);
     assert.equal(missionCommands[1].type, 'run_mission'); assert.equal(missionCommands[1].worker_profile, 'fixture-role'); assert.equal(missionCommands[1].max_workers, 2);
     assert.equal(await ui('document.querySelector(".mission-result").textContent.includes("fixture-sha")'), true, 'runtime branch and acceptance are visible');
-    assert.equal(await ui('state.missionStreams.size'), 2, 'parallel worker text stays separate');
+    assert.equal(missionCommands[1].persistent_minutes, 1440);
+    assert.equal(missionCommands[1].max_requests, 200);
+    assert.deepEqual(missionCommands[1].acceptance, ['npm test', 'npm run build']);
+    assert.equal(await ui('document.querySelectorAll(".mission-objective b").length'), 0);
+    assert.match(await ui('document.querySelector(".mission-metrics").textContent'), /18 \/ 200 requests/);
+    assert.match(await ui('document.querySelector(".mission-checks").textContent'), /npm test/);
+    assert.match(await ui('document.querySelector(".mission-audits").textContent'), /Final review · PASS/);
+    assert.equal(await ui('document.querySelector(".worker-review select").options.length'), 2, 'parallel worker text stays separate');
+    assert.equal(await ui('document.querySelector(".mission-card").nextElementSibling'), null, 'no duplicate streams after the live card');
     await ui('document.querySelector(".worker-review").open=true; document.querySelector(".worker-review select").value="w-b"; document.querySelector(".worker-review select").dispatchEvent(new Event("change"))');
     assert.match(await ui('document.querySelector(".worker-review pre").textContent'), /Second worker/);
     await ui('document.querySelector(".mission-card > button").click()');
@@ -380,6 +492,8 @@ async function run() {
     await ui('document.getElementById("review-files").value="page.txt"; document.getElementById("review-files").dispatchEvent(new Event("change"))');
     for (let n = 0; n < 100 && !(await ui('document.getElementById("review-content").textContent.includes("+after")')); n++) await pause(30);
     assert.match(await ui('document.getElementById("review-content").textContent'), /<script>plain text<\/script>/);
+    assert.equal(await ui('document.querySelector(".diff-added").textContent'), '+after <script>plain text</script>');
+    assert.equal(await ui('document.querySelector(".diff-removed").textContent.trim()'), '-before');
     assert.equal(await ui('document.querySelectorAll("#review-content script").length'), 0, 'diff content cannot create executable markup');
     if (process.env.SUI_DESKTOP_SCREENSHOT) { await pause(250); fs.writeFileSync(path.resolve(process.env.SUI_DESKTOP_SCREENSHOT).replace(/\.png$/, '-mission-review.png'), (await win.capturePage()).toPNG()); }
     await ui('document.getElementById("review-agents").value="w-a.jsonl"; document.getElementById("review-agents").dispatchEvent(new Event("change"))');
@@ -406,12 +520,24 @@ async function run() {
     assert.equal(missionCommands[2].text, 'Goal B', 'repeat sends the exact objective shown on screen');
     assert.equal(await ui('[...document.querySelectorAll(".msg.user")].at(-1).textContent'), 'Run mission: Goal B');
     fixtureMissionReject = true;
-    await ui('document.getElementById("message").value="Rejected goal"; document.getElementById("send").click()');
+    await ui('document.getElementById("message").value="Rejected goal"; $("message").dispatchEvent(new Event("input")); document.getElementById("send").click()');
     for (let n = 0; n < 100 && (missionCommands.length < 4 || await ui('state.activeRun !== null')); n++) await pause(30);
     assert.equal(await ui('state.lastMissionTask'), 'Goal B', 'a rejected draft cannot replace the last accepted goal');
     assert.equal(await ui('document.getElementById("message").value'), 'Rejected goal');
     fixtureMissionReject = false;
     await ui('document.getElementById("message").value=""; document.getElementById("message").dispatchEvent(new Event("input"))');
+    for (let n = 0; n < 100 && await ui('state.missionInfoPending'); n++) await pause(30);
+    await ui('$("message").value="Draft stays here"; SuiMission.actions(transcript(), {run_dir:"/fixture/stopped",checkpoint:{resumable:true,seconds:3600,max_requests:25,completed:["a"],total:2}},true); document.querySelector(".mission-resume").click()');
+    assert.equal(missionCommands.length, 4, 'resume requires a new explicit confirmation');
+    assert.equal(await ui('$("mission-settings").open && $("mission-check-field").classList.contains("hidden")'), true);
+    await ui('$("mission-apply").click()');
+    for (let n = 0; n < 100 && (missionCommands.length < 5 || await ui('state.activeRun !== null')); n++) await pause(30);
+    assert.equal(missionCommands[4].text, '');
+    assert.equal(missionCommands[4].resume, '/fixture/stopped');
+    assert.equal(missionCommands[4].max_requests, 25);
+    assert.deepEqual(missionCommands[4].acceptance, []);
+    assert.equal(await ui('$("message").value'), 'Draft stays here');
+    await ui('$("message").value=""; $("message").dispatchEvent(new Event("input"))');
     for (let n = 0; n < 100 && await ui('state.missionInfoPending'); n++) await pause(30);
     const checksBefore = fixtureMissionChecks;
     await ui('window.dispatchEvent(new Event("focus"))');

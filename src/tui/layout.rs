@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 pub struct Regions {
     pub header: Rect,
     pub content: Rect,
+    pub completion: Option<Rect>,
     pub sidebar: Option<Rect>,
     /// Runway for the lane slime, directly above the composer.
     pub lane: Option<Rect>,
@@ -36,7 +37,7 @@ fn lane_rows(area: Rect, app: &App) -> u16 {
 }
 
 pub fn regions(area: Rect, app: &App) -> Regions {
-    let side = app.sidebar && area.width >= 110 && area.height >= 12;
+    let side = app.tab != Tab::Settings && app.sidebar && area.width >= 110 && area.height >= 12;
     let width = area.width.saturating_sub(if side { 31 } else { 0 });
     let input = app.input.view(width.saturating_sub(4).max(1) as usize);
     let chat = app.tab == Tab::Chat;
@@ -74,7 +75,15 @@ pub fn regions(area: Rect, app: &App) -> Regions {
         content.height = content.height.saturating_sub(n - 1);
         Rect::new(composer.x, composer.y - n, composer.width, n)
     });
+    // Both hit testing and scroll anchoring must use the same visible rows.
+    let commands = app.suggestions().len();
+    let completion = (commands > 0 && content.width >= 16 && content.height >= 4).then(|| {
+        let height = (commands.min(6) as u16 + 2).min(content.height - 1);
+        content.height -= height;
+        Rect::new(content.x, content.bottom(), content.width.min(68), height)
+    });
     Regions {
+        completion,
         header: rows[0],
         content,
         sidebar: side.then(|| {
