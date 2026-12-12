@@ -114,6 +114,10 @@ impl Drop for Pty {
 
 /// Spawn `sui tui` under a real pty against the mock provider.
 fn spawn(port: u16, repo: &PathBuf, home: &PathBuf) -> Pty {
+    spawn_with(port, repo, home, &["tui"])
+}
+
+fn spawn_with(port: u16, repo: &PathBuf, home: &PathBuf, args: &[&str]) -> Pty {
     std::fs::write(
         home.join(".config/sui/config.toml"),
         format!(
@@ -131,7 +135,9 @@ fn spawn(port: u16, repo: &PathBuf, home: &PathBuf) -> Pty {
         })
         .unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_sui"));
-    cmd.arg("tui");
+    for arg in args {
+        cmd.arg(arg);
+    }
     cmd.cwd(repo);
     cmd.env("HOME", home);
     cmd.env("TERM", "xterm-256color");
@@ -156,6 +162,38 @@ fn spawn(port: u16, repo: &PathBuf, home: &PathBuf) -> Pty {
         child,
         master: pair.master,
     }
+}
+
+#[test]
+fn pty_draft_waits_for_enter_and_settings_remains_a_separate_screen() {
+    let (repo, home) = fixture();
+    let mut p = spawn_with(
+        mock(),
+        &repo,
+        &home,
+        &["tui", "--draft", "review-the-parcel-status"],
+    );
+    wait_for("unsent draft", Duration::from_secs(10), || {
+        count(&p.buf, "review-the-parcel-status") > 0
+    });
+    send(&mut p, b"\x14\x14\x14\x14");
+    wait_for("models settings", Duration::from_secs(5), || {
+        count(&p.buf, "Providers & roles") > 0
+    });
+    send(&mut p, b"\t");
+    wait_for("next page", Duration::from_secs(5), || {
+        count(&p.buf, "mission budget") > 0
+    });
+    assert_eq!(count(&p.buf, "deny"), 0);
+    send(&mut p, b"\x1b");
+    wait_for("draft restored", Duration::from_secs(5), || {
+        count(&p.buf, "review-the-parcel-status") > 1
+    });
+    send(&mut p, b"\r");
+    wait_for("send only after Enter", Duration::from_secs(10), || {
+        count(&p.buf, "deny") > 0
+    });
+    send(&mut p, b"\x11");
 }
 
 fn count(buf: &Arc<Mutex<Vec<u8>>>, pat: &str) -> usize {
@@ -373,14 +411,14 @@ fn pty_mouse_drag_copies_osc52() {
         count(&p.buf, "Enter") > 0
     });
     // Submit a real task: the new empty state is not a transcript item.
-    let idle_paints = count(&p.buf, "IDLE");
+    let finished = count(&p.buf, "ended");
     send(&mut p, b"Inspect the workspace\r");
     wait_for("permission modal", Duration::from_secs(15), || {
         count(&p.buf, "deny") > 0
     });
     send(&mut p, b"n");
     wait_for("run finished", Duration::from_secs(10), || {
-        count(&p.buf, "IDLE") > idle_paints
+        count(&p.buf, "ended") > finished
     });
     // Wire coordinates are 1-based: header y=1, top padding y=2,
     // user label y=3, task text y=4. Drag a visible task-text range.
@@ -403,8 +441,7 @@ fn pty_view_shortcuts_work_from_activity_focus() {
         count(&p.buf, "Enter") > 0
     });
     send(&mut p, b"inspect workspace\r");
-    // Fast responses can coalesce running/done before a paint, so IDLE
-    // need not be repainted. Completion always adds the footer outcome.
+    // Fast responses can coalesce into a single frame. Check the footer outcome.
     wait_for("run complete", Duration::from_secs(10), || {
         count(&p.buf, "ended") > 0
     });
@@ -414,7 +451,7 @@ fn pty_view_shortcuts_work_from_activity_focus() {
     });
     send(&mut p, b"\x02"); // Ctrl+B: one physical chord.
     wait_for("sidebar", Duration::from_secs(5), || {
-        count(&p.buf, "agents") > 0
+        count(&p.buf, "MODELS") > 0
     });
     send(&mut p, b"\x12"); // Ctrl+R, still in activity focus.
     wait_for("reasoning saved", Duration::from_secs(5), || {

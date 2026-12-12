@@ -152,6 +152,14 @@ impl Buf {
             cursor_col,
         }
     }
+    /// Avoid copying a large draft on every frame to detect command completion.
+    pub(super) fn command_prefix(&self) -> Option<String> {
+        (self.chars.first() == Some(&'/')
+            && self.cursor == self.chars.len()
+            && self.chars.len() <= 32
+            && self.chars[1..].iter().all(char::is_ascii_lowercase))
+        .then(|| self.text())
+    }
     pub fn home(&mut self) {
         self.cursor = 0;
     }

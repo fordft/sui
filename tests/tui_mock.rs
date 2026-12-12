@@ -184,6 +184,7 @@ fn app_with_mock(repo: &Path, port: u16) -> App {
         base_url: Some(format!("http://127.0.0.1:{port}/v1")),
         model: Some(model.into()),
         kind: None,
+        keyring: None,
         key_env: None,
         api_key: None,
         prompt_cache_key: None,
@@ -201,7 +202,13 @@ fn app_with_mock(repo: &Path, port: u16) -> App {
         orchestrator_profile: Some("mock-ctrl".into()),
         worker_profile: Some("mock-worker".into()),
         auditor_profile: None,
+        solo_model: None,
+        orchestrator_model: None,
+        worker_model: None,
+        auditor_model: None,
         worker_count: Some(1),
+        persistent_minutes: None,
+        mission_requests: None,
         reasoning: None,
         mouse: None,
         acceptance: vec![],
@@ -489,7 +496,7 @@ async fn tui_mission_events_flow() {
     app.mode = Mode::Mission;
     app.input.set("/run build the thing");
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let Effect::RunMission { task, run } = app.effects.pop().unwrap() else {
+    let Effect::RunMission { task, run, .. } = app.effects.pop().unwrap() else {
         panic!()
     };
     assert_eq!(task, "build the thing");
@@ -507,6 +514,7 @@ async fn tui_mission_events_flow() {
         image_input: false,
     };
     let cfg = MissionCfg {
+        options: Default::default(),
         repo: repo.clone(),
         run_dir: jdir(),
         control: prof("ctrl", "ctrl-model"),
@@ -576,10 +584,7 @@ fn tui_settings_roles_and_forms() {
     }
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.role_profile(Role::Solo).as_deref(), Some("mock-ctrl"));
-    assert_eq!(
-        app.profiles["mock-ctrl"].model.as_deref(),
-        Some("manual-model-x")
-    );
+    assert_eq!(app.model_for_role(Role::Solo), Some("manual-model-x"));
 
     // worker concurrency toggle
     let rows = app.settings_rows();
@@ -1057,14 +1062,25 @@ fn workspace_change_resets_auto() {
     let (mut app, _rx) = perm_app(&repo);
     app.modal = None;
     app.auto.store(true, std::sync::atomic::Ordering::Relaxed);
+    let other = repo.join("other");
     app.modal = Some(Modal::Text {
         title: "workspace path".into(),
-        buf: Buf::from("/tmp/other"),
+        buf: Buf::from(&other.to_string_lossy()),
         target: sui::tui::app::TextTarget::Workspace,
     });
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(app.modal, Some(Modal::Text { .. })),
+        "a missing folder is not saved"
+    );
+    assert_eq!(app.ui.workspace.as_deref(), repo.to_str());
+    std::fs::create_dir_all(&other).unwrap();
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(!app.auto.load(std::sync::atomic::Ordering::Relaxed));
-    assert_eq!(app.ui.workspace.as_deref(), Some("/tmp/other"));
+    assert_eq!(
+        app.ui.workspace.as_deref(),
+        other.canonicalize().unwrap().to_str()
+    );
 }
 
 /// Regression: saving a provider form must persist the key to
@@ -1074,7 +1090,10 @@ fn provider_form_save_keeps_key() {
     use sui::tui::app::ProvType;
     let repo = fixture_repo();
     let mut app = app_with_mock(&repo, 1);
-    app.modal = Some(Modal::Provider(ProvForm::new(ProvType::Custom)));
+    let mut f = ProvForm::new(ProvType::Custom);
+    f.base_url.set("http://127.0.0.1:9/v1");
+    f.model.set("mock");
+    app.modal = Some(Modal::Provider(f));
     // fields: Name, BaseUrl, Model, Auth, Test, Save, Cancel
     // move focus to Auth (3) and switch to ApiKey
     for _ in 0..3 {
@@ -1124,6 +1143,7 @@ fn provider_save_config_file_persists() {
     let mut app = app_with_mock(&repo, 1);
     let mut f = ProvForm::new(ProvType::Custom);
     f.name.set("mine");
+    f.model.set("mock");
     f.base_url.set("http://127.0.0.1:9");
     f.store = Store::ConfigFile;
     // fields for Custom+ApiKey — set auth + key directly
@@ -2244,13 +2264,17 @@ fn snapshot_settings_sections() {
     for section in [
         "providers",
         "roles",
-        "execution",
-        "appearance",
-        "web research",
-        "workspace",
+        "Mission",
+        "Permissions",
+        "Appearance",
+        "Project",
     ] {
         assert!(s.contains(section), "missing section {section}:\n{s}");
     }
+    assert!(
+        !s.contains("mission budget"),
+        "settings pages never bleed into each other"
+    );
     assert!(s.contains("mock-ctrl"), "profile row visible:\n{s}");
     assert!(s.contains("codex"), "codex profile row visible:\n{s}");
     assert!(s.contains("ChatGPT OAuth"), "codex renders as oauth:\n{s}");
@@ -2258,6 +2282,21 @@ fn snapshot_settings_sections() {
         s.contains("(via orchestrator)"),
         "auditor fallback marked:\n{s}"
     );
+    let step = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    for (label, absent) in [
+        ("mission budget", "local actions"),
+        ("web research", "theme"),
+        ("appearance", "workspace"),
+        ("workspace", "web research"),
+    ] {
+        app.key(step);
+        let terminal = frame(&app, 80, 24);
+        let visible = format!("{}", terminal.backend());
+        assert!(
+            visible.contains(label) && !visible.contains(absent),
+            "{label}: {visible}"
+        );
+    }
     // a header is never selectable: nav from row 0 lands on a real row
     app.settings_sel = 0;
     app.settings_move(1);
@@ -2269,17 +2308,168 @@ fn snapshot_settings_sections() {
         app.settings_move(1);
         assert!(!app.settings_rows()[app.settings_sel].is_header());
     }
-    // and the list scrolls to keep the last row in view
+    // Give the temporary workspace path enough cells even with a long TMPDIR.
+    let width = (repo.display().to_string().len() + 60).max(110) as u16;
+    let mut t = Terminal::new(TestBackend::new(width, 32)).unwrap();
     t.draw(|f| sui::tui::draw::draw(f, &app)).unwrap();
     let s = format!("{}", t.backend());
     assert!(
-        s.contains("directory"),
+        s.contains("workspace") && s.contains("directory"),
         "bottom row scrolled into view:\n{s}"
     );
     assert!(
         s.contains(&repo.display().to_string()),
         "workspace path:\n{s}"
     );
+}
+
+#[test]
+fn settings_sections_are_reachable_on_small_screens_and_never_send_the_draft() {
+    use sui::tui::app::SettingsPage;
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    app.input.set("Unsent work");
+    app.tab = Tab::Settings;
+    app.sidebar = true;
+    app.settings_sel = 0;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.key(enter);
+    assert!(matches!(app.modal, Some(Modal::Provider(_))));
+    frame(&app, 110, 24);
+    assert!(!app
+        .hits
+        .borrow()
+        .iter()
+        .any(|z| matches!(z.hit, Hit::Setting(_) | Hit::Section(_))));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    frame(&app, 110, 24);
+    let (x, y) = zone(&app, |h| *h == Hit::Section(SettingsPage::Permissions));
+    click(&mut app, x, y);
+    let rows = app.settings_rows();
+    assert!(matches!(rows[app.settings_sel], SettingsRow::Auto));
+    let small = format!("{}", frame(&app, 50, 16).backend());
+    assert!(
+        small.contains("Permissions") && small.contains("Ask before changes"),
+        "{small}"
+    );
+    assert!(!small.contains("appearance"));
+    app.key(enter);
+    app.key(enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmLocalAccess)));
+    assert!(!app.auto.load(std::sync::atomic::Ordering::Relaxed));
+    app.key(key('n'));
+    assert!(!app.auto.load(std::sync::atomic::Ordering::Relaxed));
+    app.key(enter);
+    app.key(key('y'));
+    assert!(app.auto.load(std::sync::atomic::Ordering::Relaxed));
+    app.key(enter);
+    assert!(!app.auto.load(std::sync::atomic::Ordering::Relaxed));
+    app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert!(matches!(rows[app.settings_sel], SettingsRow::Mode));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(enter);
+    assert!(app.effects.iter().any(|e| matches!(e, Effect::ShowMcp)));
+    assert_eq!(app.input.text(), "Unsent work");
+    assert!(!app
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::SendTask { .. })));
+}
+
+#[test]
+fn command_suggestions_fill_a_draft_and_never_run_workers_on_selection() {
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.key(key('/'));
+    let first = frame(&app, 80, 24);
+    assert!(format!("{}", first.backend()).contains("/resume"));
+    app.key(press(KeyCode::Down));
+    app.key(press(KeyCode::Tab));
+    assert_eq!(app.input.text(), "/mission");
+    assert_eq!(app.mode, Mode::Solo);
+    app.key(press(KeyCode::Enter));
+    assert_eq!(app.mode, Mode::Mission);
+    app.paste("/ru");
+    let matches = format!("{}", frame(&app, 80, 24).backend());
+    assert!(matches.contains("/run") && !matches.contains("/resume"));
+    app.key(press(KeyCode::Enter));
+    assert_eq!(app.input.text(), "/run ");
+    assert!(!app.running);
+    app.input.set("");
+    app.paste("/se");
+    app.key(press(KeyCode::Esc));
+    frame(&app, 80, 24);
+    assert_eq!(app.input.text(), "/se");
+    assert!(!app
+        .hits
+        .borrow()
+        .iter()
+        .any(|z| matches!(z.hit, Hit::Suggest(_))));
+    app.key(press(KeyCode::Backspace));
+    app.key(key('e'));
+    let _ = frame(&app, 80, 24);
+    let (x, y) = zone(&app, |h| matches!(h, Hit::Suggest(_)));
+    click(&mut app, x, y);
+    assert_eq!(app.input.text(), "/settings");
+    app.key(press(KeyCode::Enter));
+    assert_eq!(app.tab, Tab::Settings);
+    assert!(!app
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::SendTask { .. })));
+}
+
+#[test]
+fn changes_shows_actionable_review_instead_of_the_wire_message() {
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    app.apply_event(UiEvent::AuditResult(json!({
+        "verdict":"FAIL", "stage":"review", "sha":"not-a-duplicate",
+        "findings":[{"severity":"blocker","detail":"Missing edge case"}],
+        "required_fixes":["Handle empty files"]
+    })));
+    app.tab = Tab::Changes;
+    let visible = format!("{}", frame(&app, 100, 24).backend());
+    for text in [
+        "Final review · FAIL",
+        "blocker · Missing edge case",
+        "Required fix · Handle empty files",
+    ] {
+        assert!(visible.contains(text), "{visible}");
+    }
+    assert!(!visible.contains("not-a-duplicate"));
+    assert!(!visible.contains("required_fixes"));
+}
+
+#[test]
+fn home_actions_and_mission_progress_preserve_input() {
+    use sui::tui::commands::Command;
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    app.set_mode(Mode::Mission);
+    app.input.set("Do some work");
+    frame(&app, 120, 34);
+    let (x, y) = zone(&app, |h| *h == Hit::Home(Command::RunMission));
+    click(&mut app, x, y);
+    assert_eq!(app.input.text(), "/run Do some work");
+    assert!(!app.running);
+    app.running = true;
+    app.apply_event(UiEvent::MissionProgress {
+        run: 1,
+        seconds: 86400,
+        used: 10,
+        limit: 27,
+        repairs: 1,
+        completed: 2,
+        total: 4,
+    });
+    let visible = format!("{}", frame(&app, 118, 34).backend());
+    assert!(
+        visible.contains("17 requests") && visible.contains("2/4 tasks"),
+        "{visible}"
+    );
+    assert!(!app
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::SendTask { .. })));
 }
 
 /// Snapshot: a failed step paints its excerpt inside the folded group.
@@ -3301,4 +3491,137 @@ fn audit_usage_retains_unknown_fields_and_model_attribution() {
     for text in ["first-model", "second-model", "150", "200", "partial", "—"] {
         assert!(visible.contains(text), "missing {text}: {visible}");
     }
+}
+
+#[test]
+fn mission_settings_edit_limits_and_operator_checks_without_sending_chat() {
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    app.tab = Tab::Settings;
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let activate = |app: &mut App, row: fn(&SettingsRow) -> bool| {
+        let i = app.settings_rows().iter().position(row).unwrap();
+        app.settings_activate(i);
+    };
+    activate(&mut app, |r| matches!(r, SettingsRow::Persistence));
+    assert_eq!(app.ui.persistent_minutes, Some(60));
+    activate(&mut app, |r| matches!(r, SettingsRow::RequestLimit));
+    let field = |app: &mut App, text: &str| {
+        let Some(Modal::Text { buf, .. }) = &mut app.modal else {
+            panic!("missing editor")
+        };
+        buf.set(text);
+        app.key(enter);
+    };
+    field(&mut app, "10001");
+    assert!(app.ui.mission_requests.is_none());
+    field(&mut app, "137");
+    assert_eq!(app.ui.mission_requests, Some(137));
+    activate(&mut app, |r| matches!(r, SettingsRow::Acceptance));
+    field(&mut app, "cargo test");
+    assert_eq!(app.ui.acceptance, ["cargo test"]);
+    activate(&mut app, |r| matches!(r, SettingsRow::EditCheck(0)));
+    field(&mut app, &"x".repeat(4097));
+    assert_eq!(app.ui.acceptance, ["cargo test"]);
+    field(&mut app, "npm test");
+    assert_eq!(app.ui.acceptance, ["npm test"]);
+    activate(&mut app, |r| matches!(r, SettingsRow::EditCheck(0)));
+    field(&mut app, "");
+    assert!(app.ui.acceptance.is_empty());
+    assert!(app.input.text().is_empty());
+}
+
+#[test]
+fn persistent_picker_requires_a_record_and_explicit_confirmation_and_keeps_the_draft() {
+    use sui::mission::persistence::{Recent, RunEntry};
+    use sui::tui::commands::Command;
+    let mut app = app_with_mock(&fixture_repo(), 0);
+    app.tab = Tab::Chat;
+    app.input.set("Draft must stay");
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let open = |app: &mut App| {
+        app.command(Command::Missions);
+        let Some(Effect::ListMissions { request }) = app.effects.pop() else {
+            panic!()
+        };
+        app.missions_loaded(
+            request,
+            Ok(Recent {
+                runs: vec![
+                    RunEntry {
+                        id: "m-finished".into(),
+                        title: "Finished".into(),
+                        status: json!({"resumable":false}),
+                    },
+                    RunEntry {
+                        id: "m-stopped".into(),
+                        title: "Project".into(),
+                        status: json!({"resumable":true, "completed":["a"], "total":2}),
+                    },
+                ],
+                omitted: 0,
+                scan_truncated: false,
+            }),
+        );
+    };
+    open(&mut app);
+    app.paste("m-elsewhere");
+    app.key(enter);
+    assert!(matches!(app.modal, Some(Modal::Picker(_))));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    open(&mut app);
+    app.key(enter);
+    app.key(enter);
+    assert!(matches!(app.modal, Some(Modal::ConfirmMission { .. })));
+    app.key(key('n'));
+    assert!(!app.running && app.effects.is_empty());
+    open(&mut app);
+    app.key(enter);
+    app.key(key('y'));
+    assert!(
+        matches!(app.effects.pop(),Some(Effect::RunMission {resume:Some(id),..}) if id=="m-stopped")
+    );
+    assert!(app.running);
+    assert_eq!(app.input.text(), "Draft must stay");
+}
+
+#[test]
+fn provider_and_catalog_work_with_clicks_and_keep_the_draft() {
+    let repo = fixture_repo();
+    let mut app = app_with_mock(&repo, 1);
+    app.input.set("keep my draft");
+    let mut form = ProvForm::new(ProvType::Ollama);
+    form.name.set("work");
+    app.modal = Some(Modal::Provider(form));
+    let select = |app: &mut App, hit: Hit| {
+        frame(app, 110, 32);
+        let (x, y) = zone(app, |v| *v == hit);
+        click(app, x, y);
+    };
+    select(&mut app, Hit::ProviderField(Field::Model));
+    let Some(Effect::FetchModels { request, .. }) = app.effects.pop() else {
+        panic!("catalog not requested")
+    };
+    app.models_loaded(
+        request,
+        vec![sui::provider::ModelInfo {
+            id: "model-a".into(),
+            context_length: None,
+            tools_claimed: None,
+            price_in: None,
+            price_out: None,
+        }],
+        None,
+    );
+    select(&mut app, Hit::PickerItem(0));
+    assert!(matches!(&app.modal,Some(Modal::Provider(f)) if f.model.text()=="model-a"));
+    select(&mut app, Hit::ProviderField(Field::Auth));
+    select(&mut app, Hit::ProviderField(Field::ApiKey));
+    app.paste("  example-key  ");
+    let display = frame(&app, 86, 24);
+    assert!(!format!("{}", display.backend()).contains("example-key"));
+    select(&mut app, Hit::ProviderField(Field::Save));
+    assert!(
+        matches!(app.effects.pop(),Some(Effect::SaveProfile{key:Some(key),model,..}) if key=="example-key" && model=="model-a")
+    );
+    assert_eq!(app.input.text(), "keep my draft");
 }

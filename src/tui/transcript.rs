@@ -49,6 +49,12 @@ pub fn clean(s: &str) -> String {
         )
         .unwrap()
     });
+    if s.as_bytes()
+        .iter()
+        .all(|&b| b == b'\n' || (b' '..=b'~').contains(&b))
+    {
+        return s.to_owned();
+    }
     let s = ANSI.replace_all(s, "");
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -97,29 +103,45 @@ fn tail_rows(text: &str, w: usize, n: usize) -> Vec<String> {
     out
 }
 
-/// Wrap `s` to display width — grapheme-cluster aware: a Thai vowel or
-/// ZWJ-joined emoji never splits from its base, wide chars count 2,
-/// combining marks count 0. Breaks happen on width, not byte count.
-pub fn wrap(s: &str, w: usize) -> Vec<String> {
+/// Yield borrowed row slices. ASCII source lines need neither a Unicode
+/// width lookup nor one allocation per character. Mixed lines still use
+/// grapheme clusters, including Thai marks, combining accents and emoji.
+fn line_slices(mut line: &str, width: usize) -> impl Iterator<Item = &str> {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
-    let w = w.max(1);
-    let mut out = Vec::new();
-    for raw in s.split('\n') {
-        let mut cur = String::new();
-        let mut cw = 0usize;
-        for g in raw.graphemes(true) {
-            let gw = UnicodeWidthStr::width(g);
-            if cw + gw > w && !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-                cw = 0;
-            }
-            cur.push_str(g);
-            cw += gw;
+    let width = width.max(1);
+    let ascii = line.is_ascii() && !line.as_bytes().iter().any(u8::is_ascii_control);
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-        out.push(cur);
-    }
-    out
+        let end = if ascii {
+            line.len().min(width)
+        } else {
+            let mut columns = 0;
+            let mut end = line.len();
+            for (index, g) in line.grapheme_indices(true) {
+                columns += UnicodeWidthStr::width(g);
+                if columns > width && index > 0 {
+                    end = index;
+                    break;
+                }
+            }
+            end
+        };
+        let (row, rest) = line.split_at(end);
+        line = rest;
+        done = rest.is_empty();
+        Some(row)
+    })
+}
+
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
+    s.split('\n')
+        .flat_map(|line| line_slices(line, w))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Slice a plain-text row by terminal display columns [c0, c1) —
@@ -187,9 +209,9 @@ pub fn paint_sel(line: Line<'static>, c0: usize, c1: usize, sty: Style) -> Line<
 /// Whole transcript as rows. `width` = inner body width.
 pub fn rows(app: &App, width: usize) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
-    let fs = app.focusables();
     let sel: Option<(u64, Option<u64>)> = if app.nav {
-        fs.get(app.nav_sel)
+        app.focusables()
+            .get(app.nav_sel)
             .map(|&(gi, ii)| (app.groups[gi].id, ii.map(|i| app.groups[gi].items[i].id())))
     } else {
         None
@@ -601,7 +623,7 @@ fn emit_item(
                 } else {
                     Style::default()
                 };
-                for line in wrap(raw, body_w) {
+                for line in line_slices(raw, body_w) {
                     if count == TEXT_CAP {
                         push(
                             out,
@@ -697,7 +719,13 @@ fn emit_item(
             // summary is model-generated text — strip control
             // sequences before it reaches a header row (escape-sequence
             // injection into the transcript).
-            let head = clean(summary.lines().next().unwrap_or(""));
+            let contract =
+                name == "submit_result" && matches!(status, Some(ToolStatus::Intercepted));
+            let head = if contract {
+                "sent for validation".to_owned()
+            } else {
+                clean(summary.lines().next().unwrap_or(""))
+            };
             let (glyph, label, gsty) = match status {
                 None => ("◜", "…", Style::default().fg(app.theme().mission)),
                 Some(ToolStatus::Ok) => ("✓", "ok", Style::default().fg(app.theme().muted)),
@@ -734,7 +762,11 @@ fn emit_item(
                 owner,
                 vec![
                     Span::styled(
-                        format!("{mark}  {glyph} {who}{name}{tail_info} — {head}"),
+                        if contract {
+                            format!("{mark}  {glyph} {who}result · {head}")
+                        } else {
+                            format!("{mark}  {glyph} {who}{name}{tail_info} — {head}")
+                        },
                         sty(gsty),
                     ),
                     Span::styled(format!("  {at}"), dim(app)),
@@ -871,5 +903,53 @@ fn emit_item(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    fn reference(s: &str, w: usize) -> Vec<String> {
+        let mut rows = vec![];
+        for raw in s.split('\n') {
+            let mut line = String::new();
+            let mut columns = 0;
+            for glyph in raw.graphemes(true) {
+                let n = glyph.width();
+                if columns + n > w.max(1) && !line.is_empty() {
+                    rows.push(std::mem::take(&mut line));
+                    columns = 0;
+                }
+                line.push_str(glyph);
+                columns += n;
+            }
+            rows.push(line);
+        }
+        rows
+    }
+
+    #[test]
+    fn row_slices_match_reference_for_controls_mixed_scripts_emoji_and_long_lines() {
+        for sample in [
+            "",
+            "\n",
+            "a\n\n\tb\r\n",
+            "กิ๊นข้าวหรือยัง\n🧑‍💻e\u{301}🌱",
+            "🇹🇭🇯🇵🇺🇸半角かな香港",
+            "\u{200d}\u{200b}x",
+            "ASCII code with a long line. ",
+            "\x1b[32mgreen\x1b[0m",
+            "\x1b]0;title\nmore\x07payload",
+        ] {
+            for w in [0, 1, 2, 5, 8, 15, 42, 80] {
+                let text = sample.repeat(15);
+                assert_eq!(wrap(&text, w), reference(&text, w));
+                assert_eq!(wrap(&clean(&text), w), reference(&clean(&text), w));
+            }
+        }
+        assert_eq!(clean("x\x1b[31mred\x1b[0m\t\ry"), "xred    y");
+        assert_eq!(wrap(&"b".repeat(80000), 80).len(), 1000);
     }
 }

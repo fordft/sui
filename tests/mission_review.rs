@@ -228,6 +228,33 @@ async fn recorded_mission_review_reads_pinned_diff_and_evidence_without_changing
         .await
         .unwrap();
     assert!(worker["entries"].to_string().contains("test passed"));
+    // The bounded tail can start inside a UTF-8 sequence. A partial record
+    // must not conceal later, complete worker evidence.
+    let mut large = format!(
+        "{}\n",
+        json!({"type":"assistant","data":{"content":"ก".repeat(3_000_000)}})
+    );
+    for i in 0..70 {
+        large.push_str(&format!(
+            "{}\n",
+            json!({"type":"assistant","data":{"content":format!("step-{i}")}})
+        ));
+    }
+    std::fs::write(run.join("w-one.jsonl"), large).unwrap();
+    let tail = sui::mission::review::load(&workspace, &run, None, Some("w-one.jsonl"))
+        .await
+        .unwrap();
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 60);
+    assert_eq!(tail["earlier_bytes"], true);
+    assert_eq!(tail["omitted"], 10);
+    assert!(tail["entries"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("step-10"));
+    assert!(tail["entries"][59]["text"]
+        .as_str()
+        .unwrap()
+        .contains("step-69"));
     assert!(
         sui::mission::review::load(&workspace, &run, Some("../secret"), None)
             .await

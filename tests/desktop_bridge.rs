@@ -3,6 +3,47 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 #[test]
+fn desktop_model_edits_preserve_credentials_and_do_not_replace_other_profiles() {
+    let root = std::env::temp_dir().join(format!("sui-edit-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    std::fs::write(&config, "[profiles.work]\nmodel = 'before'\nkey_env = 'WORK_API_TOKEN'\napi_key = 'private-fixture-key'\n").unwrap();
+    let invoke = |input: &Value| {
+        let mut setup = Command::new(env!("CARGO_BIN_EXE_sui"))
+            .arg("desktop-setup")
+            .env("HOME", &root)
+            .env("SUI_HOME", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(setup.stdin.take().unwrap(), "{input}").unwrap();
+        let result = setup.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("private-fixture-key"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-fixture-key"));
+        result.status.success()
+    };
+    let mut change = json!({"name":"work","model":"after","kind":"chat-completions","keep_key":true,"base_url":"https://api.openai.com/v1/"});
+    assert!(invoke(&change));
+    let saved = std::fs::read_to_string(&config).unwrap();
+    let profile = &saved.parse::<toml::Value>().unwrap()["profiles"]["work"];
+    assert_eq!(profile["model"].as_str(), Some("after"));
+    assert_eq!(profile["key_env"].as_str(), Some("WORK_API_TOKEN"));
+    assert_eq!(profile["api_key"].as_str(), Some("private-fixture-key"));
+    change["base_url"] = json!("https://another.example/v1");
+    assert!(!invoke(&change));
+    change["keep_key"] = json!(false);
+    change["create_only"] = json!(true);
+    assert!(!invoke(&change));
+    assert_eq!(saved, std::fs::read_to_string(&config).unwrap());
+    change["name"] = json!("fresh");
+    assert!(invoke(&change));
+    assert!(!invoke(&change));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn desktop_setup_and_bridge_start_without_a_terminal() {
     let root =
         std::env::temp_dir().join(format!("sui-desktop-bridge-{:016x}", rand::random::<u64>()));

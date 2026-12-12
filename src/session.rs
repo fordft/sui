@@ -15,16 +15,30 @@ pub struct Signature {
     pub provider: String,
     pub system: String,
     pub tools: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
     pub guidance: Option<String>,
 }
 impl Signature {
     pub fn current(provider: &crate::provider::Provider, workspace: &Path) -> Self {
-        let hashes =
-            crate::context::layer_hashes(&crate::tools::schemas(), &crate::context::system());
+        let registry = crate::mcp::Registry::load(None).unwrap_or_default();
+        Self::with_mcp(provider, workspace, &registry)
+    }
+    pub fn with_mcp(
+        provider: &crate::provider::Provider,
+        workspace: &Path,
+        registry: &crate::mcp::Registry,
+    ) -> Self {
+        let mut schemas = crate::tools::schemas();
+        if registry.enabled() {
+            schemas.extend(crate::mcp::schemas());
+        }
+        let hashes = crate::context::layer_hashes(&schemas, &crate::context::system());
         Self {
             provider: provider.resume_fingerprint(),
             system: hashes.static_prefix,
             tools: hashes.tool_schema,
+            mcp: registry.signature(),
             guidance: crate::charter::project_guidance(workspace)
                 .map(|g| crate::context::sha256_hex(g.as_bytes())),
         }
@@ -54,7 +68,56 @@ pub struct SessionLock {
     owner: u32,
 }
 impl SessionLock {
+    /// Check the live writer without creating files or changing permissions.
+    #[cfg(unix)]
+    fn locked(dir: &Path, name: &str) -> Result<bool> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(name))?;
+        anyhow::ensure!(f.metadata()?.is_file(), "invalid Mission lock");
+        // SAFETY: flock takes an owned, open fd. Closing releases our probe.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(true)
+        } else {
+            Err(error.into())
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn locked(_: &Path, _: &str) -> Result<bool> {
+        bail!("Mission status requires Unix")
+    }
+
+    pub fn is_active(dir: &Path) -> Result<bool> {
+        Self::locked(dir, "session.lock")
+    }
+
+    // Recovery reads a stopped session. It must not make the old ID
+    // look like a live writer or redirect a stop to a different run.
+    pub(crate) fn is_resuming(dir: &Path) -> Result<bool> {
+        if !dir.join("resume.lock").try_exists()? {
+            return Ok(false);
+        }
+        Self::locked(dir, "resume.lock")
+    }
+
+    pub(crate) fn reserve_resume(dir: &Path) -> Result<Self> {
+        let lock = Self::acquire_named(dir, "resume.lock")?;
+        anyhow::ensure!(!Self::is_active(dir)?, "Mission is still active");
+        Ok(lock)
+    }
+
     pub fn acquire(dir: &Path) -> Result<Self> {
+        Self::acquire_named(dir, "session.lock")
+    }
+
+    fn acquire_named(dir: &Path, name: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         {
@@ -68,7 +131,8 @@ impl SessionLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let f = opts.open(dir.join("session.lock"))?;
+        let f = opts.open(dir.join(name))?;
+        anyhow::ensure!(f.metadata()?.is_file(), "invalid session lock");
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;

@@ -1,4 +1,4 @@
-//! sui-mission: bounded multi-agent execution (v0.2).
+//! sui-mission: interactive and detached multi-agent execution.
 //!
 //! strong-profile orchestrator → homogeneous cheap-profile workers →
 //! deterministic validation → integration → strong-profile audit.
@@ -30,28 +30,55 @@ use sui::tools::ToolContext;
 #[command(
     name = "sui-mission",
     version,
-    about = "bounded multi-agent mission execution"
+    about = "Coordinate work in isolated Git worktrees and verify the merged result",
+    after_help = "Examples\n  sui-mission --control-profile codex --worker-profile codex --task \"Fix the parser\" --acceptance \"cargo test\"\n  sui-mission --list\n  sui-mission --status RUN_ID\n  sui-mission --persistent --control-profile codex --worker-profile codex --resume RUN_ID --minutes 60\n\nMission commands run as your OS user. Only run trusted projects."
 )]
 struct Cli {
     /// Strong native model profile (orchestrator + auditor + escalation)
-    #[arg(long)]
-    control_profile: String,
+    #[arg(long, required_unless_present_any = ["status", "stop", "list"])]
+    control_profile: Option<String>,
     /// Cheap native model profile (homogeneous worker pool)
-    #[arg(long)]
-    worker_profile: String,
+    #[arg(long, required_unless_present_any = ["status", "stop", "list"])]
+    worker_profile: Option<String>,
     /// Native auditor profile (default: follows the control plane)
     #[arg(long)]
     auditor_profile: Option<String>,
     /// Mission objective
-    #[arg(long)]
-    task: String,
+    #[arg(long, required_unless_present_any = ["resume", "status", "stop", "list"], conflicts_with_all=["resume","status","stop","list"])]
+    task: Option<String>,
+    /// Keep repairing and verifying until accepted, blocked, stopped or out of budget
+    #[arg(long, conflicts_with = "compare")]
+    persistent: bool,
+    /// Mission-wide wall-clock budget (1–1440 minutes, default 1440)
+    #[arg(long, requires="persistent", value_parser=clap::value_parser!(u64).range(1..=1440))]
+    minutes: Option<u64>,
+    /// Provider attempt cap shared by all agents and retries (default 500)
+    #[arg(long, requires = "persistent")]
+    max_requests: Option<usize>,
+    /// Start a fresh budget from a stopped checkpoint. Revalidate committed work
+    #[arg(long, requires="persistent", conflicts_with_all=["status","stop","acceptance","trusted_path"])]
+    resume: Option<String>,
+    /// List up to 100 recent persistent Missions for this checkout, including Desktop and TUI
+    #[arg(long, conflicts_with_all=["status","stop","persistent","compare","resume"])]
+    list: bool,
+    /// Show JSON status for a persistent run ID, without contacting a provider
+    #[arg(long, conflicts_with_all=["stop","persistent","compare"])]
+    status: Option<String>,
+    /// Ask an active persistent run on this host to stop (keeps its worktrees)
+    #[arg(long, conflicts_with_all=["persistent","compare"])]
+    stop: Option<String>,
+    /// Run on this host after the terminal closes. Unattended prompts are denied
+    #[arg(long, requires = "persistent")]
+    detach: bool,
+    #[arg(long, hide = true, requires = "detach")]
+    detached_id: Option<u128>,
     /// Repository root (original checkout is never modified)
     #[arg(long)]
     workspace: Option<PathBuf>,
     /// Config file containing profiles (else ~/.config/sui/config.toml)
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Worker pool size cap (1 or 2; >1 only after serial delegation passes)
+    /// Simultaneous worker cap per independent wave (1–4)
     #[arg(long, default_value = "1")]
     max_workers: usize,
     /// Run the three-strategy comparison in isolated disposable envs
@@ -114,6 +141,11 @@ async fn fresh_env(orig: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
+struct Services {
+    web: sui::web::WebCfg,
+    mcp: sui::mcp::Registry,
+}
+
 /// Single-agent strategy (strong-only or cheap-only): one agent in its own
 /// worktree on the env clone, generic worker contract, no orchestration.
 async fn solo(
@@ -123,6 +155,7 @@ async fn solo(
     session: &str,
     prof: &Profile,
     task: &str,
+    services: &Services,
 ) -> Result<TrialRow> {
     let t0 = Instant::now();
     let base = worktree::head(env).await?;
@@ -136,7 +169,7 @@ async fn solo(
             workspace: wt.clone(),
             bash_timeout: Duration::from_millis(al.bash_timeout_ms),
             bash_timeout_max: Duration::from_millis(al.bash_timeout_max_ms),
-            web: Some(sui::web::WebService::new(sui::web::load_cfg(None))),
+            web: Some(sui::web::WebService::new(services.web.clone())),
             canon_root: std::sync::OnceLock::new(),
             ui: std::sync::OnceLock::new(),
             code_intel: Default::default(),
@@ -163,7 +196,8 @@ async fn solo(
                 .as_ref()
                 .map(|k| context::sha256_hex(k.as_bytes())),
         },
-    );
+    )
+    .with_mcp(services.mcp.clone());
     a.set_quiet(true);
     a.run_turn(&format!(
         "Implement this objective in this repository worktree:\n{task}\n\
@@ -179,19 +213,24 @@ async fn solo(
         .await
         .context("commit candidate changes")?;
     let mut usage = mission::UsageAgg::default();
-    for line in std::fs::read_to_string(run_dir.join(format!("{journal_name}.jsonl")))
-        .unwrap_or_default()
-        .lines()
-    {
-        let e: Value = match serde_json::from_str(line) {
+    use std::io::BufRead;
+    let file = std::fs::File::open(run_dir.join(format!("{journal_name}.jsonl")))?;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let e: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
         if e["type"] != "request" {
             continue;
         }
-        usage.add_journal(&e["data"]["usage"]);
+        usage.add_priced(&e["data"]["usage"], prof);
     }
+    let (control, worker) = if journal_name.starts_with("strong-") {
+        (usage, mission::UsageAgg::default())
+    } else {
+        (mission::UsageAgg::default(), usage)
+    };
     Ok(TrialRow {
         strategy: journal_name.to_string(),
         outcome: if changed.is_empty() {
@@ -202,8 +241,8 @@ async fn solo(
         candidate_sha: Some(sha),
         external: vec![],
         ext_pass: None,
-        control: mission::UsageAgg::default(),
-        worker: usage,
+        control,
+        worker,
         elapsed_ms: t0.elapsed().as_millis(),
         repairs: 0,
         escalations: 0,
@@ -224,7 +263,7 @@ async fn external_acceptance(
         let o = tokio::process::Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["checkout", base, "--", p])
+            .args(["--literal-pathspecs", "checkout", base, "--", p])
             .output()
             .await;
         match o {
@@ -236,7 +275,7 @@ async fn external_acceptance(
             Err(e) => rows.push(format!("trusted-path {p}: {e}")),
         }
     }
-    let mut all_ok = true;
+    let mut all_ok = rows.is_empty();
     for cmd in cmds {
         match spawn_bounded(
             dir,
@@ -263,30 +302,6 @@ async fn external_acceptance(
     (rows, if cmds.is_empty() { None } else { Some(all_ok) })
 }
 
-fn est_cost(u: &mission::UsageAgg, p: &Profile) -> Option<f64> {
-    let pr = p.pricing.as_ref()?;
-    if u.requests == 0
-        || [
-            u.input_known,
-            u.cache_read_known,
-            u.cache_write_known,
-            u.output_known,
-        ]
-        .iter()
-        .any(|known| *known != u.requests)
-    {
-        return None;
-    }
-    pr.estimate(&sui::types::Usage {
-        input_tokens: Some(u.input),
-        cache_read_tokens: Some(u.cache_read),
-        cache_write_tokens: Some(u.cache_write),
-        output_tokens: Some(u.output),
-        complete: true,
-        estimated: false,
-    })
-}
-
 fn known_count(tokens: u64, known: u64, requests: u64) -> String {
     if known == 0 {
         "unknown".into()
@@ -306,40 +321,179 @@ fn rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+/// Start a separate session without shell parsing or an inherited terminal.
+/// The launcher returns only once there is an inspectable checkpoint.
+#[cfg(unix)]
+async fn detach(root: &Path, id: u128) -> Result<()> {
+    use std::process::Stdio;
+    let session = format!("m-{id:032x}");
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("--detached-id")
+        .arg(id.to_string())
+        .args(std::env::args_os().skip(1))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and accesses no inherited Rust state.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    for _ in 0..200 {
+        if root
+            .join(&session)
+            .join("mission-checkpoint.json")
+            .is_file()
+        {
+            println!("{session}");
+            eprintln!("Inspect with sui-mission --status {session} or stop with sui-mission --stop {session}");
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("Mission exited before confirming startup ({status}). Inspect {session} or run in the foreground.");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Startup may be blocked on the filesystem. Always return its ID so an
+    // operator can inspect or stop it without accidentally starting it twice.
+    anyhow::bail!(
+        "Mission startup unconfirmed. Check sui-mission --status {session} before retrying."
+    )
+}
+
+#[cfg(not(unix))]
+async fn detach(_: &Path, _: u128) -> Result<()> {
+    anyhow::bail!("detached Mission execution requires Unix")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    anyhow::ensure!(cli.trials >= 1, "provide at least one trial");
     let repo = cli
         .workspace
         .unwrap_or(std::env::current_dir()?)
         .canonicalize()?;
+    let root = sui::session::runs_root();
+    if cli.list {
+        let recent = mission::persistence::recent(&root, &repo).await?;
+        let index = serde_json::json!({
+            "runs":recent.runs.into_iter().map(|r|r.status).collect::<Vec<_>>(),
+            "omitted":recent.omitted,"scan_truncated":recent.scan_truncated
+        });
+        println!("{}", serde_json::to_string_pretty(&index)?);
+        return Ok(());
+    }
+    if let Some(id) = cli.status.as_ref().or(cli.stop.as_ref()) {
+        let dir = mission::persistence::resolve(&root, id)?;
+        let mut info = mission::persistence::status(&dir, &repo).await?;
+        if cli.stop.is_some() {
+            anyhow::ensure!(info["active"] == true, "Mission is not running");
+            mission::persistence::request_stop(&dir)?;
+            info["stop_requested"] = true.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    let resume = cli
+        .resume
+        .as_ref()
+        .map(|id| mission::persistence::resolve(&root, id))
+        .transpose()?;
+    let task = cli
+        .task
+        .unwrap_or_else(|| format!("Resume {}", cli.resume.as_deref().unwrap_or_default()));
+    anyhow::ensure!(
+        !task.trim().is_empty() && task.len() <= 128 * 1024,
+        "provide an objective up to 128 KiB"
+    );
+    let persistent = cli
+        .persistent
+        .then(|| {
+            mission::Budget::new(
+                cli.minutes.unwrap_or(1440) * 60,
+                cli.max_requests
+                    .unwrap_or(mission::persistence::DEFAULT_REQUESTS),
+            )
+        })
+        .transpose()?;
+    anyhow::ensure!(
+        (1..=mission::MAX_WORKERS).contains(&cli.max_workers),
+        "choose 1–4 workers"
+    );
+    mission::plan::validate_trusted(&cli.trusted_path)?;
+    anyhow::ensure!(
+        cli.trusted_path.is_empty() || !cli.acceptance.is_empty(),
+        "--trusted-path requires --acceptance"
+    );
+    mission::plan::validate_commands(&cli.acceptance)?;
     config::validate_native_config(cli.config.as_deref(), &repo)?;
-    let control = config::resolve_profile(&cli.control_profile, cli.config.as_deref())?;
-    let worker = config::resolve_profile(&cli.worker_profile, cli.config.as_deref())?;
+    let control = config::resolve_profile(
+        cli.control_profile
+            .as_deref()
+            .context("--control-profile required")?,
+        cli.config.as_deref(),
+    )?;
+    let worker = config::resolve_profile(
+        cli.worker_profile
+            .as_deref()
+            .context("--worker-profile required")?,
+        cli.config.as_deref(),
+    )?;
     let auditor = cli
         .auditor_profile
         .as_deref()
         .map(|name| config::resolve_profile(name, cli.config.as_deref()))
         .transpose()?;
-    let max_workers = cli.max_workers.clamp(1, 2);
-
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let session = format!("m-{ts}-{}", std::process::id());
-    let run_dir = std::env::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".local/share/sui/runs")
-        .join(&session);
-    std::fs::create_dir_all(&run_dir)?;
+    let services = Services {
+        mcp: sui::mcp::Registry::load(cli.config.as_deref())?,
+        web: sui::web::load_cfg(cli.config.as_deref()),
+    };
+    if !cli.trusted_path.is_empty() {
+        worktree::verify_trusted(&repo, &worktree::preflight(&repo).await?, &cli.trusted_path)
+            .await?;
+    }
+    let max_workers = cli.max_workers;
+    let id = cli.detached_id.unwrap_or_else(rand::random::<u128>);
+    let session = format!("m-{id:032x}");
+    if cli.detach && cli.detached_id.is_none() {
+        worktree::preflight(&repo).await?;
+        // A fresh process, argv preserved verbatim. Never fork a live runtime
+        // into user work or ask a shell to parse a task again.
+        if let Some(dir) = &resume {
+            let status = mission::persistence::status(dir, &repo).await?;
+            anyhow::ensure!(
+                status["resumable"] == true && status["base"] == worktree::head(&repo).await?,
+                "checkpoint is active, accepted or its base changed"
+            );
+        }
+        return detach(&root, id).await;
+    }
+    let run_dir = root.join(&session);
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir(&run_dir)?;
 
     eprintln!("mission {session}");
+    if let Some(b) = persistent {
+        eprintln!(
+            "  persistent: {}s · {} provider attempts · up to {max_workers} workers",
+            b.seconds, b.requests
+        );
+    }
     eprintln!("  control: native:{} → {}", control.name, control.model);
     eprintln!("  worker:  native:{} → {}", worker.name, worker.model);
     if let Some(a) = &auditor {
         eprintln!("  auditor: native:{} → {}", a.name, a.model);
     }
-    let verified = control.credentials_available() && worker.credentials_available();
+    let verified = control.credentials_available()
+        && worker.credentials_available()
+        && auditor.as_ref().is_none_or(Profile::credentials_available);
     if !verified {
         eprintln!("  warning: credentials missing — report will be UNVERIFIED");
     }
@@ -350,12 +504,30 @@ async fn main() -> Result<()> {
     let mission_cfg = |env: &Path, rd: &Path, sess: &str| {
         let al = sui::config::agent_limits(env);
         mission::MissionCfg {
+            options: mission::Options {
+                background: false,
+                expected_base: None,
+                persistent,
+                resume: resume.clone(),
+                config_path: cli.config.clone(),
+                mcp: Some(services.mcp.clone()),
+                trusted_paths: if cli.compare {
+                    vec![]
+                } else {
+                    cli.trusted_path.clone()
+                },
+                acceptance: if cli.compare {
+                    vec![]
+                } else {
+                    cli.acceptance.clone()
+                },
+            },
             repo: env.to_path_buf(),
             run_dir: rd.to_path_buf(),
             control: control.clone(),
             worker: worker.clone(),
             auditor: auditor.clone(),
-            objective: cli.task.clone(),
+            objective: task.clone(),
             max_workers,
             session: sess.to_string(),
             keep_worktrees: true, // compare envs are disposable; keep candidates
@@ -368,9 +540,7 @@ async fn main() -> Result<()> {
             events: None,
             cancel: None,
             session_approve: None,
-            web: Some(sui::web::WebService::new(sui::web::load_cfg(
-                cli.config.as_deref(),
-            ))),
+            web: Some(sui::web::WebService::new(services.web.clone())),
             run: 1,
         }
     };
@@ -404,7 +574,8 @@ async fn main() -> Result<()> {
                             &format!("strong-{trial}"),
                             &session,
                             control_p,
-                            &cli.task,
+                            &task,
+                            &services,
                         )
                         .await?
                     }
@@ -415,7 +586,8 @@ async fn main() -> Result<()> {
                             &format!("cheap-{trial}"),
                             &session,
                             worker_p,
-                            &cli.task,
+                            &task,
+                            &services,
                         )
                         .await?
                     }
@@ -471,18 +643,24 @@ async fn main() -> Result<()> {
         // plain mission in the user's repo: the integration branch IS the
         // deliverable; original checkout stays untouched.
         let cfg = mission::MissionCfg {
-            // the external suite needs the candidate dir to still exist
-            keep_worktrees: cli.keep_worktrees || !cli.acceptance.is_empty(),
+            keep_worktrees: cli.keep_worktrees,
             ..mission_cfg(&repo, &run_dir, &session)
         };
-        let repo_base = worktree::head(&repo).await?;
         let r = mission::run(cfg).await?;
-        let mut row = TrialRow {
+        let row = TrialRow {
             strategy: "mission".into(),
             outcome: r.outcome.clone(),
             candidate_sha: r.accepted_sha.clone(),
-            external: vec![],
-            ext_pass: None,
+            external: r
+                .operator_checks
+                .iter()
+                .map(|item| format!("{}: {}", item["cmd"], item["ok"]))
+                .collect(),
+            ext_pass: if r.operator_checks.is_empty() {
+                None
+            } else {
+                Some(r.operator_checks.iter().all(|x| x["ok"] == true))
+            },
             control: r.control_usage,
             worker: r.worker_usage,
             elapsed_ms: r.elapsed_ms,
@@ -492,11 +670,6 @@ async fn main() -> Result<()> {
         if let (Some(b), Some(sha)) = (&r.branch, &r.accepted_sha) {
             eprintln!("· accepted candidate: {b} @ {sha}");
         }
-        let integ = run_dir.join("worktrees/integration");
-        let (ext, pass) =
-            external_acceptance(&integ, &cli.acceptance, &cli.trusted_path, &repo_base).await;
-        row.external = ext;
-        row.ext_pass = pass;
         rows.push(row);
     }
 
@@ -506,14 +679,16 @@ async fn main() -> Result<()> {
         ($($a:tt)*) => {{ let _ = writeln!(out, $($a)*); }};
     }
     p!("# mission {session}");
-    p!("objective: {}", cli.task);
+    p!("objective: {}", task);
     p!(
         "repo: {} (compare envs are disposable clones of committed state)",
         repo.display()
     );
     p!(
-        "external acceptance: {}",
-        if cli.acceptance.is_empty() {
+        "operator checks: {}",
+        if cli.resume.is_some() {
+            "preserved from checkpoint".into()
+        } else if cli.acceptance.is_empty() {
             "none provided".into()
         } else {
             cli.acceptance.join(" && ")
@@ -524,14 +699,10 @@ async fn main() -> Result<()> {
     p!("| strategy | outcome | ext accept | sha | reqs(c/w) | cached(c/w) | cost | elapsed | repairs | escal |");
     p!("|---|---|---|---|---|---|---|---|---|---|");
     for r in &rows {
-        let cc = est_cost(&r.control, &control);
-        let wc = est_cost(&r.worker, &worker);
-        let cost = match (cc, wc) {
-            (Some(a), Some(b)) => format!("${:.4}", a + b),
-            (Some(a), None) => format!("${:.4}?", a),
-            (None, Some(b)) => format!("${:.4}?", b),
-            _ => "n/a".into(),
-        };
+        let cost = r
+            .control
+            .total_cost(&r.worker)
+            .map_or_else(|| "unknown".into(), |total| format!("${total:.6}"));
         p!(
             "| {} | {} | {} | {} | {}/{} | {}/{} | {} | {}ms | {} | {} |",
             r.strategy,
@@ -572,7 +743,7 @@ async fn main() -> Result<()> {
         rows.iter().map(|r| r.worker.telemetry_known).sum::<u64>(),
         rows.iter().map(|r| r.worker.requests).sum::<u64>()
     );
-    p!("host: RSS {}KB (dev build)", rss_kb());
+    p!("host: RSS {}KB", rss_kb());
     if !verified {
         p!("");
         p!("**verdict: UNVERIFIED — credentials missing**");
@@ -592,5 +763,8 @@ async fn main() -> Result<()> {
     let rfile = run_dir.join("mission-report.md");
     std::fs::write(&rfile, &out)?;
     eprintln!("report: {}", rfile.display());
+    if !cli.compare && rows[0].outcome != "accepted" {
+        anyhow::bail!("Mission unfinished: {}", rows[0].outcome);
+    }
     Ok(())
 }

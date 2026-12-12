@@ -12,6 +12,7 @@ pub mod desktop_setup;
 pub mod events;
 pub mod export;
 pub mod journal;
+pub mod mcp;
 pub mod mission;
 pub mod permission;
 pub mod provider;

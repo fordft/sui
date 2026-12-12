@@ -56,18 +56,67 @@ fn open_role_model(app: &mut App) {
 }
 
 #[test]
+fn cancelling_model_selection_never_changes_the_role() {
+    let mut app = app();
+    let previous = app.ui.solo_profile.clone();
+    open_role_model(&mut app);
+    let id = request(&app);
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.models_loaded(id, catalog(), None);
+    assert!(app.modal.is_none());
+    assert_eq!(app.ui.solo_profile, previous);
+    assert_eq!(app.profiles["gateway"].model.as_deref(), Some("old-model"));
+    assert!(!app
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::SaveUi | Effect::SaveProfile { .. })));
+}
+
+#[test]
 fn catalog_selection_saves_only_model_id_for_role() {
     let mut app = app();
     open_role_model(&mut app);
     app.models_loaded(request(&app), catalog(), None);
     enter(&mut app);
-    assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
-        Some("cx/gpt-6-sol")
-    );
-    assert!(app.effects.iter().any(|e| matches!(e,
-        Effect::SaveProfile { model, .. } if model == "cx/gpt-6-sol"
-    )));
+    assert_eq!(app.model_for_role(Role::Solo), Some("cx/gpt-6-sol"));
+    assert!(app.effects.iter().any(|e| matches!(e, Effect::SaveUi)));
+    assert!(!app
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::SaveProfile { .. })));
+    assert_eq!(app.profiles["gateway"].model.as_deref(), Some("old-model"));
+    assert_eq!(app.model_for_role(Role::Worker), Some("old-model"));
+    assert_eq!(app.model_for_role(Role::Auditor), Some("old-model"));
+}
+
+#[test]
+fn selecting_a_worker_model_never_rewrites_its_shared_account_or_the_auditor() {
+    let mut app = app();
+    app.ui.orchestrator_profile = Some("gateway".into());
+    app.ui.orchestrator_model = Some("planner".into());
+    let row = app
+        .settings_rows()
+        .iter()
+        .position(|r| matches!(r, SettingsRow::Role(Role::Worker)))
+        .unwrap();
+    app.settings_activate(row);
+    enter(&mut app);
+    let id = request(&app);
+    app.models_loaded(id, catalog(), None);
+    enter(&mut app);
+    assert_eq!(app.model_for_role(Role::Worker), Some("cx/gpt-6-sol"));
+    assert_eq!(app.model_for_role(Role::Orchestrator), Some("planner"));
+    assert_eq!(app.model_for_role(Role::Auditor), Some("planner"));
+    assert_eq!(app.model_for_role(Role::Solo), Some("old-model"));
+    assert_eq!(app.profiles["gateway"].model.as_deref(), Some("old-model"));
+    // The provider default remains usable if the catalog fails.
+    app.settings_activate(row);
+    enter(&mut app);
+    let id = request(&app);
+    app.models_loaded(id, vec![], Some("offline".into()));
+    enter(&mut app);
+    assert!(app.ui.worker_model.is_none());
+    assert_eq!(app.model_for_role(Role::Worker), Some("old-model"));
 }
 
 #[test]
@@ -75,6 +124,7 @@ fn catalog_selection_saves_only_model_id_in_provider_form() {
     let mut app = app();
     let mut form = ProvForm::new(ProvType::Custom);
     form.name.set("new-gateway");
+    form.base_url.set("http://127.0.0.1:9/v1");
     form.focus = form
         .fields()
         .iter()
@@ -171,10 +221,7 @@ fn metadata_filter_selects_the_matching_id_and_keeps_display_details() {
         .collect();
     assert!(text.contains("ctx=272000 tools $2.00/$8.00per-M"));
     enter(&mut app);
-    assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
-        Some("cx/gpt-6-sol")
-    );
+    assert_eq!(app.model_for_role(Role::Solo), Some("cx/gpt-6-sol"));
 }
 
 #[test]
@@ -212,10 +259,7 @@ fn delayed_catalog_cannot_replace_another_dialog_or_newer_fetch() {
     // Duplicate/stale replies must also leave an already loaded catalog alone.
     app.models_loaded(new_request, vec![], Some("duplicate reply".into()));
     enter(&mut app);
-    assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
-        Some("cx/gpt-6-sol")
-    );
+    assert_eq!(app.model_for_role(Role::Solo), Some("cx/gpt-6-sol"));
 }
 
 #[test]
@@ -227,7 +271,7 @@ fn model_ids_and_manual_entry_are_preserved_verbatim() {
     app.models_loaded(request(&app), models, None);
     enter(&mut app);
     assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
+        app.model_for_role(Role::Solo),
         Some("literal ctx=123 tools")
     );
 
@@ -240,10 +284,7 @@ fn model_ids_and_manual_entry_are_preserved_verbatim() {
     enter(&mut app); // manual IDs also work before the catalog responds
     app.models_loaded(pending_request, catalog(), None);
     assert!(app.modal.is_none());
-    assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
-        Some("manual model / exact")
-    );
+    assert_eq!(app.model_for_role(Role::Solo), Some("manual model / exact"));
 
     open_role_model(&mut app);
     app.models_loaded(request(&app), vec![], Some("unavailable".into()));
@@ -252,10 +293,7 @@ fn model_ids_and_manual_entry_are_preserved_verbatim() {
     };
     p.filter.set("manual-after-error");
     enter(&mut app);
-    assert_eq!(
-        app.profiles["gateway"].model.as_deref(),
-        Some("manual-after-error")
-    );
+    assert_eq!(app.model_for_role(Role::Solo), Some("manual-after-error"));
 }
 
 #[tokio::test]
@@ -273,48 +311,22 @@ async fn selected_model_survives_save_reload_and_reaches_the_request_verbatim() 
     open_role_model(&mut app);
     app.models_loaded(request(&app), catalog(), None);
     enter(&mut app);
-    let Effect::SaveProfile {
-        name,
-        base_url,
-        model,
-        key_env,
-        key,
-        kind,
-        ..
-    } = app
-        .effects
-        .iter()
-        .find(|e| matches!(e, Effect::SaveProfile { .. }))
-        .unwrap()
-    else {
-        unreachable!()
-    };
-    assert_eq!(base_url, &base);
-    let cfg = std::env::temp_dir().join(format!(
-        "sui-model-picker-{}-{}.toml",
-        std::process::id(),
-        port
-    ));
-    sui::config::save_profile_at(
-        &cfg,
-        name,
-        base_url,
-        model,
-        key_env.as_deref(),
-        key.as_deref(),
-        kind.as_deref(),
-    )
-    .unwrap();
-    let doc: toml::Value = std::fs::read_to_string(&cfg).unwrap().parse().unwrap();
-    let reloaded: ProfileCfg = doc["profiles"][name].clone().try_into().unwrap();
-    assert_eq!(reloaded.model.as_deref(), Some("cx/gpt-6-sol"));
-    std::fs::remove_file(cfg).unwrap();
-    let provider = sui::provider::Provider::new(
-        reloaded.base_url.as_deref().unwrap(),
-        None,
-        reloaded.model.unwrap(),
-        None,
+    assert!(app.effects.iter().any(|e| matches!(e, Effect::SaveUi)));
+    let config = toml::to_string(&app.ui).unwrap();
+    let saved: UiSettings = toml::from_str(&config).unwrap();
+    assert_eq!(saved.solo_profile.as_deref(), Some("gateway"));
+    assert_eq!(saved.solo_model.as_deref(), Some("cx/gpt-6-sol"));
+    let restored = App::with_state(std::env::temp_dir(), app.profiles, saved);
+    let prof = sui::tui::resolve_role_profile(&restored, Role::Solo).unwrap();
+    assert_eq!(prof.base_url, base);
+    assert_eq!(prof.model, "cx/gpt-6-sol");
+    assert_eq!(
+        sui::tui::resolve_role_profile(&restored, Role::Worker)
+            .unwrap()
+            .model,
+        "old-model"
     );
+    let provider = sui::provider::Provider::from_profile(&prof);
     let messages = [sui::types::Message::User {
         content: "hi".into(),
     }];

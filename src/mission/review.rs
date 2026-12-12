@@ -1,20 +1,69 @@
 //! Read-only review of runtime-owned records, accepted commits and retained work.
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-fn records(path: &Path) -> Result<Vec<Value>> {
+fn journal_file(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("Review requires a regular journal file");
+    }
+    Ok(file)
+}
+
+/// Long-running workers can have much larger journals than the visible review.
+/// Discard a partial first line by bytes, including a split UTF-8 character.
+fn agent_entries(path: &Path) -> Result<(Vec<Value>, usize, bool)> {
+    use std::collections::VecDeque;
+    const WINDOW: u64 = 8 * 1024 * 1024;
+    let mut file = journal_file(path)?;
+    let len = file.metadata()?.len();
+    let bytes = len.min(WINDOW);
+    file.seek(SeekFrom::Start(len - bytes))?;
+    let mut reader = BufReader::new(file.take(bytes));
+    if len > bytes {
+        reader.skip_until(b'\n')?;
+    }
+    let mut entries = VecDeque::new();
+    let mut omitted = 0;
+    for line in reader.lines() {
+        let e: Value = serde_json::from_str(&line?)?;
+        let Some(kind) = e["type"].as_str() else {
+            continue;
+        };
+        let data = &e["data"];
+        let text = match kind {
+            "user" | "assistant" => data["content"].as_str().map(|s| preview(&json!(s), 4000)),
+            "tool" => Some(preview(
+                &json!({"name":data["name"],"args":data["args"],"status":data["status"],"exit":data["exit"],"result":data["result"]}),
+                4000,
+            )),
+            "gate" | "task_result" => Some(preview(data, 4000)),
+            _ => None,
+        };
+        if let Some(text) = text {
+            if entries.len() == 60 {
+                entries.pop_front();
+                omitted += 1;
+            }
+            entries.push_back(json!({"kind":kind,"text":text}));
+        }
+    }
+    Ok((entries.into(), omitted, len > bytes))
+}
+
+fn records(path: &Path) -> Result<Vec<Value>> {
+    let file = journal_file(path)?;
     if file.metadata()?.len() > 32 * 1024 * 1024 {
         bail!("Review journal exceeds 32 MiB; use the run export.");
     }
@@ -62,7 +111,7 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(Vec<u8>, bool)> {
     // even with --no-ext-diff and --no-textconv. Inspect names only: never read
     // configuration values (which can contain credentials) into review output.
     let mut options = Vec::new();
-    if args.contains(&"diff") {
+    if args.contains(&"diff") || args.contains(&"status") {
         let (keys, truncated) =
             capture_git(workspace, &["config", "--null", "--list", "--name-only"]).await?;
         if truncated {
@@ -89,6 +138,54 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(Vec<u8>, bool)> {
         &options.iter().map(String::as_str).collect::<Vec<_>>(),
     )
     .await
+}
+
+/// Render either the exact commit pair that passed the Mission, or the local
+/// checkout. Never compare a Mission against a moving HEAD or uncommitted work.
+pub(crate) async fn changes(workspace: &Path, candidate: Option<(&str, &str)>) -> Result<String> {
+    let mut text = String::new();
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--stat",
+        "--patch",
+    ];
+    if let Some((base, sha)) = candidate {
+        for id in [base, sha] {
+            if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("Invalid recorded commit IDs");
+            }
+        }
+        text.push_str(&format!("{} → {}\n", &base[..12], &sha[..12]));
+        args.extend([base, sha]);
+    } else {
+        let (out, truncated) = git(
+            workspace,
+            &["status", "--porcelain", "--ignore-submodules=all"],
+        )
+        .await?;
+        text.push_str(&String::from_utf8_lossy(&out));
+        if truncated {
+            text.push_str("\n… [status truncated at 128 KiB]\n");
+        }
+        if git(workspace, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .is_err()
+        {
+            text.push_str("No base commit available for a diff.");
+            return Ok(text);
+        }
+        args.push("HEAD");
+    }
+    args.push("--");
+    let (out, truncated) = git(workspace, &args).await?;
+    text.push_str(&String::from_utf8_lossy(&out));
+    if truncated {
+        text.push_str("\n… [diff truncated at 128 KiB]");
+    }
+    Ok(text)
 }
 
 async fn capture_git(workspace: &Path, args: &[&str]) -> Result<(Vec<u8>, bool)> {
@@ -246,20 +343,9 @@ pub async fn load_selection(
         if file.is_some() || !agents.iter().any(|name| name == agent) {
             bail!("Choose a recorded agent");
         }
-        let rows = records(&directory.join(agent))?.into_iter().filter_map(|e| {
-            let kind = e["type"].as_str()?;
-            let data = &e["data"];
-            let text = match kind {
-                "user" | "assistant" => data["content"].as_str().map(|s| preview(&json!(s), 4000)),
-                "tool" => Some(preview(&json!({"name":data["name"],"args":data["args"],"status":data["status"],"exit":data["exit"],"result":data["result"]}), 4000)),
-                "gate" | "task_result" => Some(preview(data, 4000)),
-                _ => None,
-            }?;
-            Some(json!({"kind":kind,"text":text}))
-        }).collect::<Vec<_>>();
-        let omitted = rows.len().saturating_sub(60);
+        let (entries, omitted, earlier_bytes) = agent_entries(&directory.join(agent))?;
         return Ok(
-            json!({"agent":agent,"entries":rows.into_iter().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),"omitted":omitted}),
+            json!({"agent":agent,"entries":entries,"omitted":omitted,"earlier_bytes":earlier_bytes}),
         );
     }
     let plan = events

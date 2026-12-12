@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const state = {
   target: null, hello: null, activeRun: null, nextRun: 1, assistant: null, annotation: null,
   browserOpen: false, browserShown: false, permissionId: null, permissionSending: false, log: null, messages: 0, projects: [], profiles: null, settingsPending: false, images: [], imagesLoading: 0, pendingSubmission: null,
-  conversationMode: 'solo', lastMissionTask: '', missionInfo: null, missionInfoPending: false, activeMission: false, missionCard: null, missionStreams: new Map(), permissionQueue: [],
+  conversationMode: 'solo', lastMissionTask: '', missionInfo: null, missionInfoPending: false, activeMission: false, missionCard: null, permissionQueue: [],
   sessionHasHistory: false, lastSubmission: null, recoveryVisible: false
 };
 const SUGGESTIONS = [
@@ -58,21 +58,34 @@ function updateSend() {
 
 function setBusy(busy) {
   const ready = !!state.hello;
+  $('mcp-button').classList.toggle('hidden', !ready);
+  $('mcp-button').disabled = !ready || busy || state.settingsPending;
+  if (!ready || busy) $('mcp-dialog').close();
   $('refresh-mission').disabled = !ready || busy || state.missionInfoPending;
   $('composer-execution').disabled = !ready || busy || state.settingsPending;
-  for (const id of ['mission-worker', 'mission-auditor', 'mission-workers']) $(id).disabled = !ready || busy;
+  $('mission-options').disabled = !ready || busy || state.settingsPending;
+  for (const button of document.querySelectorAll('.mission-resume, .mission-open-review')) button.disabled = $('mission-options').disabled;
   $('choose-model').disabled = !ready || busy || state.settingsPending;
   $('composer-reasoning').disabled = !ready || busy || state.settingsPending || (state.hello?.reasoning_choices || []).length < 2;
   $('composer-mode').disabled = !ready || (busy && state.permissionId === null) || state.settingsPending || state.permissionSending;
   document.querySelectorAll('[data-choice]').forEach(button => { button.disabled = state.settingsPending || state.permissionSending; });
   $('attach-image').disabled = !ready || busy || state.imagesLoading > 0 || !state.hello?.image_input;
-  if (busy) $('model-dialog').close();
+  if (busy || !ready) {
+    $('model-dialog').close();
+    if (providerReturn?.dialog === 'model-dialog' && !providerBusy) {
+      providerReturn = null;
+      $('provider-dialog').close();
+      resetProvider();
+    }
+  }
   $('message').disabled = !ready;
   $('composer-context').classList.toggle('hidden', !ready);
   $('stop').classList.toggle('hidden', !busy);
   $('composer-hint').textContent = busy ? 'SUI is working…' : ready ? state.conversationMode === 'mission' ? 'Enter to chat · Run mission starts workers' : 'Enter to send · Shift+Enter for a new line' : 'Connect a project to start';
   $('connection-pill').classList.toggle('busy', busy && ready);
   updateSend();
+  $('reasoning-field').classList.toggle('hidden', (state.hello?.reasoning_choices || []).length < 2);
+  window.SuiSettings.sync();
   pet().setBusy(busy);
   updateProviderForm();
 }
@@ -103,7 +116,7 @@ function appendMessage(role, content) {
   state.messages++;
   setStage();
   scrollToEnd(stick || role === 'user');
-  return { body, raw: content, queued: false };
+  return { body };
 }
 
 function appendNotice(text, error = false) {
@@ -112,26 +125,24 @@ function appendNotice(text, error = false) {
   scrollToEnd(stick);
 }
 
-function streamDelta(text, agent) {
-  const stick = pinned();
-  let message;
-  if (state.activeMission) {
-    const key = String(agent || 'mission').slice(0, 120);
-    message = state.missionStreams.get(key);
-    if (!message) { message = appendMessage('assistant', ''); message.body.before(h('div', 'mission-agent', key)); state.missionStreams.set(key, message); }
-  } else {
-    if (!state.assistant) { closeLog(true); state.assistant = appendMessage('assistant', ''); }
-    message = state.assistant;
+function streamDelta(text) {
+  if (!state.assistant) {
+    closeLog(true);
+    const { body } = appendMessage('assistant', '');
+    state.assistant = { body, write: window.SuiMarkdown.writer(body), pending: '', queued: false };
   }
-  message.raw += text;
-  if (!message.queued) {
-    message.queued = true;
-    requestAnimationFrame(() => {
-      message.queued = false;
-      window.SuiMarkdown.render(message.body, message.raw);
-      scrollToEnd(stick);
-    });
-  }
+  const message = state.assistant;
+  message.pending += text;
+  if (message.queued) return;
+  message.queued = true;
+  requestAnimationFrame(() => {
+    message.queued = false;
+    if (!message.body.isConnected) return;
+    const stick = pinned();
+    message.write(message.pending);
+    message.pending = '';
+    scrollToEnd(stick);
+  });
 }
 
 // One collapsible work log per burst of tool activity, so a long run reads as
@@ -164,6 +175,10 @@ function logLine(text, kind = '') {
   const stick = log.body.scrollHeight - log.body.scrollTop - log.body.clientHeight < 40;
   log.body.append(h('div', `wl-line${kind ? ' ' + kind : ''}`, text));
   log.steps++;
+  if (log.body.childElementCount > 400) {
+    log.body.firstChild.remove();
+    log.body.firstChild.textContent = `${log.steps - 399} earlier steps omitted from the live view.`;
+  }
   log.count.textContent = `${log.steps} step${log.steps === 1 ? '' : 's'}`;
   log.label.textContent = text.length > 90 ? text.slice(0, 89) + '…' : text;
   if (stick) log.body.scrollTop = log.body.scrollHeight;
@@ -273,7 +288,14 @@ function setWorkspace(directory) {
 function updateConnectForm() {
   const { item, resume, continuation } = formConnection();
   const browsing = !$('folder-browser').classList.contains('hidden');
-  $('connect-button').disabled = connectionBusy || providerBusy || savedProfiles.some(p => p.name === item.profile && p.kind === 'chatgpt' && !p.account?.sharing) || browsing || !item.workspace.trim() || !item.profile || (item.kind === 'ssh' && !item.host);
+  const needsHost = item.kind === 'ssh' && !item.host;
+  const needsLogin = savedProfiles.some(p => p.name === item.profile && p.kind === 'chatgpt' && !p.account?.sharing);
+  const next = needsHost ? 'Choose an SSH host first.' : browsing ? 'Select a folder to continue.'
+    : !item.workspace.trim() ? 'Choose a project folder.' : needsLogin ? 'Reconnect your ChatGPT account.'
+    : !item.profile ? 'Choose a saved profile or add a provider.' : '';
+  $('connect-next').textContent = next;
+  $('connect-button').disabled = connectionBusy || providerBusy || !!next;
+  $('show-model-setup').disabled = connectionBusy || providerBusy || needsHost;
   $('connect-button').querySelector('span').textContent = continuation ? 'Continue chat' : resume ? 'Resume chat' : 'Open workspace';
   $('connect-context').textContent = continuation ? 'Continue with conversation text. Images, tool output and approvals remain in the original chat.' : resume ? 'Return to your saved chat. Your draft stays here; nothing is sent automatically.' : '';
   $('connect-context').classList.toggle('hidden', !resume && !continuation);
@@ -298,6 +320,10 @@ function hostChanged() {
   const location = `${item.kind}:${item.host}`;
   if (location !== dialogLocation) {
     dialogLocation = location;
+    profileRequest++;
+    $('profile').value = '';
+    $('manual-profile').open = false;
+    $('profiles-status').textContent = '';
     resetProvider();
     savedProfiles = [];
     $('saved-profile').replaceChildren(new Option('Loading profiles…', ''));
@@ -435,7 +461,7 @@ async function showDialog(item, intent = null) {
     document.querySelector(`input[name="kind"][value="${item.kind}"]`).checked = true;
     $('host').value = item.host || '';
     selectedWorkspace = item.workspace;
-    $('profile').value = item.profile || 'codex';
+    $('profile').value = item.profile || '';
   }
   const current = formTarget();
   dialogLocation = `${current.kind}:${current.host}`;
@@ -449,6 +475,7 @@ async function showDialog(item, intent = null) {
 
 function updateMode() {
   const remote = document.querySelector('input[name="kind"]:checked').value === 'ssh';
+  $('ssh-notice').classList.toggle('hidden', !remote);
   $('ssh-hosts').classList.toggle('hidden', !remote);
   $('host-label').classList.toggle('hidden', !remote || $('host-choice').value !== ':manual');
   $('install-remote').classList.toggle('hidden', !remote);
@@ -500,13 +527,30 @@ async function installRemote() {
 
 let providerBusy = false;
 let profileRequest = 0;
+let providerReturn = null;
 let providerGeneration = 0;
 let profileTimer;
 let savedProfiles = [];
 let setupAccount = null;
 
 function providerLocation(item = formTarget()) { return `${item.kind}:${item.host || ''}`; }
-function providerTarget() { return { ...formTarget(), profile: $('setup-profile').value.trim() }; }
+function providerTarget() {
+  // The hidden project form may point at a completely different SSH host.
+  const target = providerReturn?.target || formTarget();
+  return { ...target, profile: $('setup-profile').value.trim() };
+}
+function providerKind() {
+  const kind = $('model-kind').value;
+  return kind === 'responses-compatible' ? 'openai-responses' : kind;
+}
+
+function sameProviderServer() {
+  const original = providerReturn?.editing;
+  return !!original?.base_url && providerKind() === (original.kind || 'chat-completions')
+    && original.name === $('setup-profile').value.trim()
+    && original.base_url.replace(/\/+$/, '') === $('model-url').value.trim().replace(/\/+$/, '');
+}
+
 function updateProviderForm() {
   const chatgpt = $('model-kind').value === 'chatgpt';
   $('chatgpt-setup').classList.toggle('hidden', !chatgpt);
@@ -514,9 +558,18 @@ function updateProviderForm() {
   $('model-url-field').classList.toggle('hidden', $('model-kind').value === 'openai-responses');
   $('model-key-field').classList.toggle('hidden', $('model-kind').value === 'ollama');
   const name = $('setup-profile').value.trim();
-  const hostReady = formTarget().kind === 'local' || !!formTarget().host;
-  const available = hostReady && !providerBusy && state.activeRun === null;
+  const target = providerTarget();
+  const hostReady = target.kind === 'local' || !!target.host;
+  const picker = providerReturn?.dialog === 'model-dialog';
+  const existing = (picker ? modelProfiles : savedProfiles).some(p => p.name === name);
+  const conflict = picker && existing && providerReturn.editing?.name !== name;
+  const available = hostReady && !providerBusy && state.activeRun === null && !conflict
+    && (!picker || (state.hello && state.target === providerReturn.target));
   const validName = /^[A-Za-z0-9_-]{1,64}$/.test(name);
+  $('provider-location').textContent = hostReady ? `Saved on ${hostLabel(target)}.` : 'Choose a host first.';
+  $('profile-name-help').textContent = !validName ? 'Use 1–64 letters, numbers, dashes or underscores.'
+    : conflict ? 'This name is already in use. Choose another name.'
+    : existing ? 'This name already exists. Saving will update that profile.' : '';
   $('chatgpt-login').disabled = !available || !validName;
   $('reload-chatgpt-models').disabled = !available || !validName;
   $('chatgpt-logout').classList.toggle('hidden', !setupAccount?.connected);
@@ -524,10 +577,12 @@ function updateProviderForm() {
   $('cancel-sign-in').classList.toggle('hidden', !providerBusy);
   $('model-kind').disabled = providerBusy;
   $('setup-profile').disabled = providerBusy;
-  $('save-model').textContent = chatgpt ? 'Use this account' : 'Use this model';
+  const keepKey = sameProviderServer();
+  $('model-key').placeholder = keepKey ? 'Leave blank to keep the saved key' : '';
+  $('save-model').textContent = picker ? 'Save and choose model' : chatgpt ? 'Use this account' : 'Use this model';
   $('save-model').disabled = !available || !validName || (chatgpt
     ? !setupAccount?.sharing
-    : !$('model-id').value.trim() || !$('model-url').value.trim() || ($('model-kind').value === 'openai-responses' && !$('model-key').value.trim()));
+    : !$('model-id').value.trim() || !$('model-url').value.trim() || ($('model-kind').value === 'openai-responses' && !keepKey && !$('model-key').value.trim()));
   updateConnectForm();
 }
 
@@ -547,6 +602,7 @@ async function refreshProfiles() {
   if (item.kind === 'ssh' && !item.host) {
     savedProfiles = [];
     $('saved-profile').replaceChildren(new Option('Choose a host first…', ''));
+    $('refresh-profiles').disabled = true;
     $('profiles-status').textContent = '';
     return;
   }
@@ -561,9 +617,9 @@ async function refreshProfiles() {
     for (const p of savedProfiles) select.append(new Option(`${p.kind === 'chatgpt' ? 'ChatGPT account' : p.model || 'Model profile'} · ${p.name}${p.account?.email ? ' · ' + p.account.email : ''}`, p.name));
     const current = savedProfiles.find(p => p.name === $('profile').value);
     if (current) select.value = current.name;
-    else if (savedProfiles.length) { select.value = savedProfiles[0].name; $('profile').value = select.value; }
+    else if (savedProfiles.length && !$('profile').value) { select.value = savedProfiles[0].name; $('profile').value = select.value; }
     $('profiles-status').textContent = result.truncated ? 'Showing the first 200 profiles.' : savedProfiles.length ? '' : 'Add a provider below to get started.';
-    if (!savedProfiles.length) $('profiles-status').textContent = 'Choose Add a provider to get started.';
+    if (!current && $('profile').value && !select.value) $('manual-profile').open = true;
     const chosen = savedProfiles.find(p => p.name === $('profile').value);
     if (chosen?.kind === 'chatgpt' && !chosen.account?.sharing) $('profiles-status').textContent = 'Select this profile to reconnect and enable ChatGPT plan usage.';
     updateConnectForm();
@@ -572,8 +628,22 @@ async function refreshProfiles() {
   } finally { if (request === profileRequest) $('refresh-profiles').disabled = false; }
 }
 
-function showProviderSetup() {
+function showProviderSetup(editing = null) {
   if (state.activeRun !== null) return;
+  const fromPicker = $('model-dialog').open;
+  const dialog = fromPicker ? 'model-dialog' : 'connect-dialog';
+  if ($(dialog).open) {
+    providerReturn = {
+      dialog, editing, scroll: $(dialog).querySelector('.dlg-body').scrollTop,
+      focus: document.activeElement, target: fromPicker ? state.target : null
+    };
+  }
+  $('provider-back').setAttribute('aria-label', fromPicker ? 'Back to models' : 'Back to project');
+  $('provider-title').textContent = editing ? 'Edit provider' : 'Add a provider';
+  if (fromPicker && !editing) {
+    $('model-kind').value = 'chatgpt';
+    changeProvider();
+  }
   $('model-setup').classList.remove('hidden');
   $('provider-error').classList.add('hidden');
   window.SuiUI.openDialog($('provider-dialog'));
@@ -582,13 +652,59 @@ function showProviderSetup() {
 
 function closeProviderSetup() {
   resetProvider();
+  const prior = providerReturn;
+  providerReturn = null;
   $('provider-dialog').close();
+  if (prior) {
+    const dialog = $(prior.dialog);
+    const picker = prior.dialog === 'model-dialog';
+    if (picker) {
+      $('model-kind').value = 'chatgpt';
+      changeProvider();
+      if (!state.hello || state.target !== prior.target) return;
+    }
+    window.SuiUI.openDialog(dialog);
+    dialog.querySelector('.dlg-body').scrollTop = prior.scroll;
+    const fallback = picker ? 'add-model-provider' : 'show-model-setup';
+    (dialog.contains(prior.focus) ? prior.focus : $(fallback)).focus({ preventScroll: true });
+  }
+}
+
+// Adding a profile from the model list must not reconnect the project or
+// transfer conversation history until the user chooses a model.
+async function providerSaved(item, generation) {
+  $('model-key').value = '';
+  if (providerReturn?.dialog === 'model-dialog') {
+    const reconnect = item.profile === state.target?.profile && providerKind() !== 'chatgpt';
+    closeProviderSetup();
+    if (!$('model-dialog').open) return;
+    if (reconnect) modelNeedsReconnect = state.hello.run_id;
+    $('model-filter').value = item.profile;
+    $('model-filter').focus();
+    $('model-filter').select();
+    state.profiles = null;
+    $('model-options').replaceChildren();
+    await loadModelPicker();
+    return;
+  }
+  $('profile').value = item.profile;
+  await refreshProfiles();
+  if (generation !== providerGeneration) return;
+  closeProviderSetup();
+  $('connect-button').focus();
 }
 
 function changeProvider() {
   resetProvider();
   const kind = $('model-kind').value;
   $('setup-profile').value = { chatgpt: 'chatgpt', 'openai-responses': 'openai', ollama: 'ollama', 'chat-completions': 'custom', 'responses-compatible': 'responses' }[kind];
+  if (providerReturn?.dialog === 'model-dialog' && !providerReturn.editing) {
+    const base = $('setup-profile').value;
+    let index = 2;
+    while (modelProfiles.some(p => p.name === $('setup-profile').value)) {
+      $('setup-profile').value = base + '-' + index++;
+    }
+  }
   $('model-url').value = kind === 'ollama' ? 'http://127.0.0.1:11434/v1' : ['chat-completions', 'responses-compatible'].includes(kind) ? '' : 'https://api.openai.com/v1';
   $('model-id').value = '';
   $('model-id').placeholder = kind === 'ollama' ? 'Installed Ollama model name' : 'Exact model ID from your provider';
@@ -598,7 +714,7 @@ function changeProvider() {
 async function loadChatgptModels(item = providerTarget(), generation = providerGeneration, refresh = false) {
   $('chatgpt-status').textContent = 'Loading account models…';
   const result = await window.sui.provider(item, { action: 'models', name: item.profile, refresh });
-  if (generation !== providerGeneration || providerLocation(item) !== providerLocation() || item.profile !== $('setup-profile').value.trim()) return;
+  if (generation !== providerGeneration || providerLocation(item) !== providerLocation(providerTarget()) || item.profile !== $('setup-profile').value.trim()) return;
   $('chatgpt-status').textContent = result.warning || (!result.items?.length ? 'No models available for this account. Check ChatGPT plan usage.' : `${setupAccount?.email || 'ChatGPT account'} · ${result.items.length} models ready. Choose a model beside the message box.${result.truncated ? ' Showing the first 200 models.' : ''}`);
   updateProviderForm();
 }
@@ -617,10 +733,7 @@ async function signInChatgpt() {
     if (setupAccount.sharing) {
       await loadChatgptModels(item, generation).catch(error => { $('chatgpt-status').textContent = String(error.message || error); });
       if (generation !== providerGeneration) return;
-      $('profile').value = item.profile;
-      await refreshProfiles();
-      closeProviderSetup();
-      $('connect-button').focus();
+      await providerSaved(item, generation);
     } else $('chatgpt-status').textContent = 'Signed in. Reconnect and allow ChatGPT plan usage to load models.';
   } catch (error) { if (generation === providerGeneration) $('chatgpt-status').textContent = String(error.message || error); }
   finally { if (generation === providerGeneration) { providerBusy = false; updateProviderForm(); } }
@@ -635,15 +748,17 @@ async function saveModel() {
   $('provider-error').classList.add('hidden');
   updateProviderForm();
   try {
-    const kind = $('model-kind').value;
-    if (kind !== 'chatgpt') await window.sui.configure(item, { name: item.profile, kind: kind === 'responses-compatible' ? 'openai-responses' : kind, base_url: $('model-url').value.trim(), model: $('model-id').value.trim(), api_key: $('model-key').value });
+    const kind = providerKind();
+    if (kind !== 'chatgpt') {
+      const apiKey = $('model-key').value;
+      await window.sui.configure(item, {
+        name: item.profile, kind, base_url: $('model-url').value.trim(), model: $('model-id').value.trim(),
+        api_key: apiKey, keep_key: !apiKey && sameProviderServer(),
+        create_only: providerReturn?.dialog === 'model-dialog' && providerReturn.editing?.name !== item.profile
+      });
+    }
     if (generation !== providerGeneration) return;
-    $('profile').value = item.profile;
-    $('model-key').value = '';
-    $('show-model-setup').textContent = '+ Add a provider';
-    await refreshProfiles();
-    closeProviderSetup();
-    $('connect-button').focus();
+    await providerSaved(item, generation);
   } catch (error) {
     if (generation === providerGeneration) {
       $('provider-error').textContent = String(error.message || error);
@@ -654,6 +769,8 @@ async function saveModel() {
 }
 
 let modelPickerRequest = 0;
+let modelProfiles = [];
+let modelNeedsReconnect = null;
 function renderModelOptions() {
   const list = $('model-options');
   list.replaceChildren();
@@ -661,7 +778,7 @@ function renderModelOptions() {
   const query = $('model-filter').value.trim().toLowerCase();
   const matches = state.profiles.filter(item => `${item.profile} ${item.model || ''} ${item.name || ''}`.toLowerCase().includes(query));
   for (const item of matches) {
-    const current = item.profile === state.target?.profile && item.model === state.hello?.model;
+    const current = modelNeedsReconnect !== state.hello?.run_id && item.profile === state.target?.profile && item.model === state.hello?.model;
     const button = h('button', 'model-option');
     button.type = 'button';
     button.setAttribute('aria-current', String(current));
@@ -686,11 +803,14 @@ async function loadModelPicker(refresh = false) {
   const request = ++modelPickerRequest;
   const target = state.target;
   const current = () => request === modelPickerRequest && $('model-dialog').open && state.hello && state.target === target;
+  $('configure-model').disabled = true;
+  $('add-model-provider').disabled = true;
   $('refresh-model-catalog').disabled = true;
   $('model-picker-status').textContent = 'Loading models…';
   try {
     const result = await window.sui.provider(target, { action: 'profiles' });
     if (!current()) return;
+    modelProfiles = result.items || [];
     const warnings = [];
     let truncated = !!result.truncated;
     const catalogs = await Promise.all((result.items || []).map(async profile => {
@@ -709,6 +829,10 @@ async function loadModelPicker(refresh = false) {
     }));
     if (!current()) return;
     state.profiles = catalogs.flat();
+    $('add-model-provider').disabled = false;
+    const selected = modelProfiles.find(p => p.name === target.profile);
+    $('configure-model').disabled = !selected || !['chatgpt', 'openai-responses', 'ollama', 'chat-completions'].includes(selected.kind || 'chat-completions');
+    $('configure-model').title = $('configure-model').disabled ? 'Managed on the project host' : '';
     state.profilesTruncated = truncated;
     state.modelCatalogNote = warnings.join(' ').slice(0, 4000);
     renderModelOptions();
@@ -719,6 +843,7 @@ async function loadModelPicker(refresh = false) {
 
 async function showModelPicker() {
   if (!state.hello || connectionBusy || state.activeRun !== null || state.settingsPending) return;
+  modelProfiles = [];
   state.profiles = null;
   state.modelCatalogNote = '';
   $('model-filter').value = '';
@@ -742,6 +867,7 @@ async function connect(item, resume = null, continuation = null, draftOptions = 
   const failedSubmission = (resume || continuation) && (resume || continuation) === state.lastSubmission?.session && sameTarget(item, state.target) ? state.lastSubmission : null;
   const intent = { target: { ...item }, resume, continuation, draftOptions };
   window.SuiReview.reset();
+  window.SuiMission.reset();
   $('model-dialog').close();
   closeFolders();
   state.hello = null;
@@ -759,13 +885,16 @@ async function connect(item, resume = null, continuation = null, draftOptions = 
     $('permission').classList.add('hidden');
     state.permissionId = null;
     state.permissionSending = false;
-    state.permissionQueue = []; state.activeMission = false; state.missionCard = null; state.missionStreams = new Map();
+    state.permissionQueue = []; state.activeMission = false; state.missionCard = null;
     state.missionInfoPending = false;
     state.conversationMode = hello.conversation_mode || 'solo'; state.lastMissionTask = hello.last_mission_task || '';
     setMissionInfo(hello.mission);
+    renderMcp();
     pet().setAsking(false);
     $('workspace-title').textContent = projectName(item);
-    $('workspace-subtitle').textContent = `${item.kind === 'ssh' ? item.host + '  /  ' : ''}${item.workspace}  ·  ${hello.model}`;
+    $('workspace-subtitle').textContent = `${hostLabel(item)}  ·  ${hello.model}`;
+    $('workspace-title').title = item.workspace;
+    $('workspace-subtitle').title = item.workspace;
     $('composer-model').textContent = hello.model_name || hello.model;
     $('composer-model').title = hello.model;
     state.settingsPending = false;
@@ -791,11 +920,14 @@ async function connect(item, resume = null, continuation = null, draftOptions = 
     document.title = `${projectName(item)} · SUI`;
     setStatus(item.kind === 'ssh' ? 'SSH connected' : 'Local', true);
     transcript().replaceChildren();
-    for (const message of hello.history || []) appendMessage(message.role, message.content);
+    for (const message of hello.history || []) {
+      if (message.role === 'runtime') appendNotice(message.content);
+      else appendMessage(message.role, message.content);
+    }
     if (hello.continuation) {
       const context = h('details', 'worklog');
       context.append(h('summary', '', `Continued from ${hello.continuation.model} · View transferred context`));
-      const text = h('pre', 'review-text', (hello.continuation.entries || []).map(entry => `${entry.role}:\n${entry.content}`).join('\n\n'));
+      const text = h('pre', 'review-text', (hello.continuation.entries || []).map(entry => `${entry.role}:\n${entry.role === 'runtime' ? entry.content.split('\nRun records:')[0].replace(/^<runtime_observation>\n/, '') : entry.content}`).join('\n\n'));
       const previous = h('button', 'btn btn-ghost btn-sm', 'Open previous chat');
       previous.type = 'button';
       previous.addEventListener('click', () => connect({ ...item, profile: hello.continuation.profile || item.profile }, hello.continuation.source));
@@ -803,9 +935,10 @@ async function connect(item, resume = null, continuation = null, draftOptions = 
       transcript().append(context);
     }
     for (const result of [...(hello.mission_results || [])].reverse()) {
-      const button = h('button', 'btn btn-ghost btn-sm', `Review mission · ${result.outcome}`);
-      button.type = 'button'; button.addEventListener('click', () => window.SuiReview.open(result.run_dir));
-      transcript().append(button);
+      const actions = h('div', 'mission-history');
+      window.SuiMission.actions(actions, result, true);
+      transcript().append(actions);
+      state.recoveryVisible = true;
     }
     if (hello.recovered) appendNotice('This chat was interrupted. Pending tools were not rerun; inspect existing changes before retrying.', true);
     await window.SuiChats.load(state.target, hello, { ...draftOptions, carry: draftOptions.carry || !!continuation });
@@ -931,14 +1064,47 @@ function restoreSubmission() {
   setBusy(false);
 }
 
+function renderMcp(error = '') {
+  const servers = state.hello?.mcp || [];
+  const enabled = servers.filter(server => server.access !== 'off' && !server.paused).length;
+  $('mcp-count').textContent = servers.length ? `${enabled} of ${servers.length} enabled` : '';
+  $('mcp-host').textContent = `${hostLabel(state.target)} · Tools follow their own approval rules, including in YOLO mode.`;
+  const root = $('mcp-servers');
+  root.replaceChildren();
+  if (!servers.length) root.append(h('p', 'field-help', 'No servers configured on this host.'));
+  for (const server of servers) {
+    const row = h('section', 'mcp-row');
+    const details = h('div');
+    const permission = {off: 'Off', ask: 'Ask first', auto: 'Automatic'}[server.access];
+    const tools = server.tools || [];
+    const names = tools.length ? tools.join(', ') + (server.omitted ? ` and ${server.omitted} more` : '') : 'All server tools';
+    details.append(h('strong', '', server.name), h('p', '', `${server.transport === 'http' ? 'Streamable HTTP' : 'stdio'} · ${permission} · ${server.timeout_seconds}s`), h('code', '', names));
+    row.append(details);
+    if (server.access !== 'off') {
+      const button = h('button', 'btn btn-soft btn-sm', server.paused ? 'Enable' : 'Pause');
+      button.type = 'button';
+      button.setAttribute('aria-label', button.textContent + ' ' + server.name);
+      button.addEventListener('click', async () => {
+        const session = state.hello;
+        for (const b of root.querySelectorAll('button')) b.disabled = true;
+        try { await window.sui.command({type: 'set_mcp_paused', server: server.name, paused: !server.paused}); }
+        catch (e) { if (state.hello === session) renderMcp(e.message); }
+      });
+      row.append(button);
+    }
+    root.append(row);
+  }
+  $('mcp-note').textContent = error || 'Pausing closes a server and clears its approvals for this connection. A new connection starts with the host configuration.';
+  $('mcp-note').classList.toggle('form-error', !!error);
+  $('mcp-dialog').querySelector('details').open = !servers.length;
+}
+
 function renderMissionMode() {
   const enabled = state.conversationMode === 'mission';
   $('composer-execution').value = state.conversationMode;
   $('run-mission').classList.toggle('hidden', !enabled);
-  $('mission-options').classList.toggle('hidden', !enabled);
-  $('mission-help').classList.toggle('hidden', !enabled);
-  $('refresh-mission').classList.toggle('hidden', !enabled);
-  $('mission-help').textContent = state.missionInfo?.issue || 'Discuss the objective, then Run mission. Workers run from committed HEAD in a separate branch; uncommitted edits are excluded.';
+  $('mission-bar').classList.toggle('hidden', !enabled);
+  $('mission-help').textContent = state.missionInfo?.issue || 'Workers run commands on a copy of your last commit.';
   setBusy(state.activeRun !== null);
 }
 
@@ -966,19 +1132,31 @@ function setMissionInfo(info) {
   renderMissionMode();
 }
 
-function beginMission(run) {
-  const root = h('section', 'mission-card');
-  root.setAttribute('aria-label', 'Mission progress');
-  const stage = h('strong', '', 'Mission · Starting');
-  const tasks = h('ul', 'mission-tasks');
-  const audit = h('p', 'field-help');
-  const result = h('p', 'mission-result');
-  root.append(stage, tasks, audit, result);
-  transcript().append(root);
-  state.missionCard = { run, root, stage, tasks, audit, result };
-  state.missionCard.record = window.SuiReview.live(root);
-  state.missionStreams = new Map();
+function beginMission(run, options) {
+  state.missionCard = window.SuiMission.begin(run, options);
   scrollToEnd();
+}
+
+// A resume never sends, clears or replaces the open draft.
+async function resumeMission(options) {
+  if (connectionBusy || !state.hello || state.activeRun !== null || state.settingsPending) return;
+  const run = state.nextRun++;
+  state.activeRun = run;
+  state.activeMission = true;
+  state.conversationMode = 'mission';
+  renderMissionMode();
+  closeLog(true);
+  appendMessage('user', 'Resume saved Mission');
+  beginMission(run, options);
+  try {
+    await window.SuiChats.flush();
+    await window.sui.command({type: 'run_mission', run, text: '', ...options});
+  } catch (error) {
+    state.missionCard.finish('Not started');
+    state.activeMission = false;
+    appendNotice(`Could not resume · ${error.message}`, true);
+    restoreSubmission();
+  }
 }
 
 function showPermission(event) {
@@ -1034,19 +1212,24 @@ async function send(executeMission = false) {
   closeLog(true);
   appendMessage('user', executeMission ? `Run mission: ${objective}` : display);
   state.activeMission = executeMission;
-  if (executeMission) beginMission(run);
+  if (executeMission) beginMission(run, window.SuiMission.options());
   $('message').value = '';
   window.SuiUI.autosize($('message'));
   clearAnnotation();
   setBusy(true);
   const command = executeMission
-    ? { type: 'run_mission', run, text: objective, worker_profile: $('mission-worker').value || null, auditor_profile: $('mission-auditor').value || null, max_workers: Number($('mission-workers').value) }
+    ? { type: 'run_mission', run, text: objective, ...window.SuiMission.options() }
     : { type: 'send', run, text, mode: state.conversationMode, images: images.map(({ name, mime, data }) => ({ name, mime, data })) };
   try { await window.SuiChats.flush(); await window.sui.command(command); }
-  catch (error) { appendNotice(`Send failed: ${error.message}`, true); restoreSubmission(); }
+  catch (error) { if (executeMission) state.missionCard.finish('Not started'); state.activeMission = false; appendNotice(`Send failed: ${error.message}`, true); restoreSubmission(); }
 }
 
 function finishRun(outcome) {
+  if (outcome === 'background') {
+    closeLog(true);
+    announce('Mission started in the background');
+    return;
+  }
   const ok = outcome === 'done' || outcome === 'accepted';
   const failed = outcome.startsWith('error') || outcome.startsWith('failed');
   closeLog(ok, !ok);
@@ -1112,10 +1295,14 @@ function recoveryNotice(message, item = state.target, container = transcript()) 
 }
 
 async function configureCurrentProvider(item = state.target) {
-  $('model-dialog').close();
-  await showDialog(item, await recoveryConnection(item));
-  showProviderSetup();
-  const selected = savedProfiles.find(p => p.name === item?.profile);
+  const fromPicker = $('model-dialog').open;
+  if (!fromPicker) {
+    await showDialog(item, await recoveryConnection(item));
+    if (!$('connect-dialog').open || providerLocation(item) !== providerLocation()) return;
+  }
+  const selected = (fromPicker ? modelProfiles : savedProfiles).find(p => p.name === item?.profile);
+  if (fromPicker && !selected) return;
+  showProviderSetup(selected);
   if (selected?.kind === 'chatgpt') {
     $('model-kind').value = 'chatgpt'; $('setup-profile').value = selected.name;
     setupAccount = selected.account; updateProviderForm();
@@ -1138,11 +1325,20 @@ async function configureCurrentProvider(item = state.target) {
 
 function onEvent(event) {
   window.SuiReview.event(event);
-  if (state.missionCard && event.run === state.missionCard.run) state.missionCard.record?.(event);
+  // A mission already keeps bounded, separate activity streams in its
+  // progress card. Avoid building a second, unbounded transcript below it.
+  if (state.activeMission && state.missionCard) {
+    // Follow a growing card unless the reader has scrolled up. Streaming
+    // text is inside its own scroll pane and does not need a layout read.
+    const follow = !['delta', 'tool_done', 'request_start'].includes(event.type) && pinned();
+    state.missionCard.event(event);
+    if (follow) scrollToEnd();
+    if (['delta', 'phase', 'tool_start', 'tool_done'].includes(event.type)) return;
+  }
   switch (event.type) {
     case 'request_start': acceptSubmission(event.run); break;
     case 'send_error':
-      if (event.run === state.activeRun) { if (state.activeMission && state.missionCard) state.missionCard.stage.textContent = 'Mission · Not started'; state.activeMission = false; appendNotice(event.message || 'Message was not accepted', true); restoreSubmission(); refreshMissionInfo(); }
+      if (event.run === state.activeRun) { if (state.activeMission && state.missionCard) state.missionCard.finish('Not started'); state.activeMission = false; appendNotice(event.message || 'Message was not accepted', true); restoreSubmission(); refreshMissionInfo(); }
       break;
     case 'permission_resolved':
       state.permissionQueue = state.permissionQueue.filter(ask => ask.id !== event.id);
@@ -1150,7 +1346,7 @@ function onEvent(event) {
       break;
     case 'delta':
       if (event.run !== state.activeRun) return;
-      streamDelta(event.text, event.agent);
+      streamDelta(event.text);
       break;
     case 'tool_start': logLine(event.summary); break;
     case 'tool_done': if (event.status !== 'ok') logLine(`${event.name}: ${event.status}${event.result ? ' · ' + event.result.slice(0, 220) : ''}`, 'fail'); break;
@@ -1161,30 +1357,22 @@ function onEvent(event) {
         else { appendNotice('Too many pending approvals; stopping the run.', true); window.sui.command({ type: 'stop' }).catch(() => {}); }
       } else showPermission(event);
       break;
+    case 'mcp_settings':
+      if (state.hello) {
+        const active = document.activeElement?.closest('.mcp-row')?.querySelector('strong')?.textContent;
+        state.hello.mcp = event.mcp;
+        renderMcp(event.error);
+        if (active) [...$('mcp-servers').children].find(row => row.querySelector('strong')?.textContent === active)?.querySelector('button')?.focus();
+      }
+      break;
+    case 'mission_status': window.SuiMission.status(event); break;
     case 'mission_info': setMissionInfo(event.mission); break;
     case 'mission_started': if (event.run === state.activeRun) { acceptSubmission(event.run); state.activeMission = true; } break;
-    case 'mission_state': if (state.missionCard) state.missionCard.stage.textContent = `Mission · ${String(event.state).slice(0, 100)}`; break;
-    case 'task_rows':
-      if (state.missionCard && Array.isArray(event.rows)) {
-        state.missionCard.tasks.replaceChildren(...event.rows.slice(0, 20).map(row => h('li', '', `${String(row.id || '?').slice(0, 100)} · ${String(row.status || 'planned').slice(0, 200)}`)));
-        if (event.rows.length > 20) state.missionCard.tasks.append(h('li', '', `${event.rows.length - 20} more tasks omitted`));
-      }
-      break;
-    case 'audit_result': if (state.missionCard) state.missionCard.audit.textContent = `Audit · ${String(event.result?.verdict || 'recorded').slice(0, 100)}`; break;
-    case 'change_set': if (state.missionCard) state.missionCard.result.textContent = `Candidate changes: ${(event.files || []).slice(0, 20).join(', ').slice(0, 3000)}`; break;
-    case 'mission_result':
-      if (state.missionCard?.run === event.run) {
-        state.missionCard.stage.textContent = `Mission · ${String(event.outcome).slice(0, 2000)}`;
-        state.missionCard.result.textContent = `Branch: ${event.branch || 'none'}\nAccepted commit: ${event.accepted_sha || 'none'}\nRun records: ${event.run_dir}\nYour current checkout was not updated. Review the candidate branch before applying it.`;
-        const review = h('button', 'btn btn-soft btn-sm', 'Review changes & checks');
-        review.type = 'button'; review.addEventListener('click', () => window.SuiReview.open(event.run_dir));
-        state.missionCard.root.append(review);
-      }
-      break;
     case 'run_done': {
       const outcome = String(event.outcome || '');
+      if (state.activeMission && state.missionCard?.run === event.run) state.missionCard.finish('Unfinished');
       acceptSubmission(event.run);
-      if (['done', 'accepted'].includes(outcome) && state.lastSubmission?.run === event.run) state.lastSubmission = null;
+      if (['done', 'accepted', 'background'].includes(outcome) && state.lastSubmission?.run === event.run) state.lastSubmission = null;
       if (event.run === state.activeRun) { state.sessionHasHistory = true; state.activeRun = null; state.assistant = null; setBusy(false); }
       state.pendingSubmission = null; state.activeMission = false; state.permissionQueue = [];
       clearPermission();
@@ -1209,11 +1397,15 @@ function onEvent(event) {
     case 'settings_error':
       state.settingsPending = false;
       $('composer-mode').value = state.hello?.approval || 'ask';
+      window.SuiSettings.error(event.message || 'Could not change permission mode');
       appendNotice(event.message || 'Could not change permission mode', true);
       setBusy(state.activeRun !== null);
       break;
     case 'sessions': renderSessions(event.items || []); break;
     case 'disconnected':
+      state.missionCard?.finish('Disconnected');
+      window.SuiMission.disconnect();
+      window.SuiMission.reset();
       $('model-dialog').close();
       state.hello = null; state.activeRun = null; state.settingsPending = false; state.permissionId = null; state.permissionSending = false; state.permissionQueue = []; state.activeMission = false; state.missionInfoPending = false; setBusy(false); setStatus('Disconnected', false);
       closeLog(false, true);
@@ -1332,7 +1524,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('refresh-hosts').addEventListener('click', refreshHosts);
   $('host').addEventListener('input', hostChanged);
   $('workspace').addEventListener('input', () => { closeFolders(); setWorkspace($('workspace').value); });
-  $('profile').addEventListener('input', updateConnectForm);
+  $('profile').addEventListener('input', () => {
+    $('saved-profile').value = $('profile').value.trim();
+    updateConnectForm();
+  });
   $('browse-workspace').addEventListener('click', () => browseFolders(formTarget().workspace));
   $('recent-workspaces').addEventListener('change', () => {
     if ($('recent-workspaces').value) { closeFolders(); setWorkspace($('recent-workspaces').value); }
@@ -1349,8 +1544,22 @@ window.addEventListener('DOMContentLoaded', async () => {
     updateConnectForm();
     $('connect-button').focus();
   });
-  $('connect-dialog').addEventListener('close', () => { closeFolders(); resetProvider(); });
-  $('show-model-setup').addEventListener('click', showProviderSetup);
+  $('connect-dialog').addEventListener('close', () => {
+    // Native close events are queued. Moving to a provider is navigation,
+    // not a cancellation of the sign-in we just started.
+    if ($('connect-dialog').open || $('provider-dialog').open || providerReturn) return;
+    clearTimeout(profileTimer);
+    profileRequest++;
+    closeFolders();
+    resetProvider();
+  });
+  $('provider-dialog').addEventListener('close', () => {
+    if ($('provider-dialog').open || !providerReturn) return;
+    providerReturn = null;
+    resetProvider();
+  });
+  $('provider-back').addEventListener('click', closeProviderSetup);
+  $('show-model-setup').addEventListener('click', () => showProviderSetup());
   $('close-provider').addEventListener('click', closeProviderSetup);
   $('provider-dialog').addEventListener('cancel', event => { event.preventDefault(); closeProviderSetup(); });
   $('save-model').addEventListener('click', saveModel);
@@ -1368,13 +1577,15 @@ window.addEventListener('DOMContentLoaded', async () => {
     catch (error) {
       state.settingsPending = false;
       $('composer-mode').value = state.hello?.approval || 'ask';
+      window.SuiSettings.error(String(error.message || error));
       appendNotice(String(error.message || error), true);
       setBusy(state.activeRun !== null);
     }
   });
-  $('close-model-picker').addEventListener('click', () => $('model-dialog').close());
+  $('close-model-picker').addEventListener('click', () => window.SuiSettings.back('model-dialog'));
   $('model-filter').addEventListener('input', renderModelOptions);
   $('configure-model').addEventListener('click', () => configureCurrentProvider());
+  $('add-model-provider').addEventListener('click', () => showProviderSetup());
   $('install-remote').addEventListener('click', installRemote);
   $('model-kind').addEventListener('change', changeProvider);
   for (const id of ['setup-profile', 'model-id', 'model-key', 'model-url']) $(id).addEventListener('input', () => {
@@ -1390,8 +1601,7 @@ window.addEventListener('DOMContentLoaded', async () => {
       $('model-kind').value = 'chatgpt';
       $('setup-profile').value = selected.name;
       setupAccount = selected.account;
-      showProviderSetup();
-      if (setupAccount?.sharing) loadChatgptModels().catch(error => { $('chatgpt-status').textContent = String(error.message || error); });
+      showProviderSetup(selected);
     }
     updateProviderForm();
   });
@@ -1415,12 +1625,20 @@ window.addEventListener('DOMContentLoaded', async () => {
         announce('Signed out of ChatGPT');
       }
       setupAccount = result.account;
-          $('chatgpt-status').textContent = result.revocation_confirmed ? 'Signed out.' : 'Signed out locally. Remote revocation was not confirmed; disconnect SUI in ChatGPT Settings.';
-      await refreshProfiles();
+      $('chatgpt-status').textContent = result.revocation_confirmed ? 'Signed out.' : 'Signed out locally. Remote revocation was not confirmed; disconnect SUI in ChatGPT Settings.';
+      if (providerReturn?.dialog === 'model-dialog') {
+        if (state.hello) await providerSaved(item, generation);
+        else {
+          providerReturn = null;
+          $('provider-dialog').close();
+          resetProvider();
+          await showDialog(item);
+        }
+      } else await refreshProfiles();
     } catch (error) { if (generation === providerGeneration) $('chatgpt-status').textContent = String(error.message || error); }
     finally { if (generation === providerGeneration) { providerBusy = false; updateProviderForm(); } }
   });
-  $('close-dialog').addEventListener('click', () => $('connect-dialog').close());
+  $('close-dialog').addEventListener('click', () => window.SuiSettings.back('connect-dialog'));
   for (const id of ['add-project', 'welcome-connect']) $(id).addEventListener('click', () => showDialog());
   for (const id of ['new-chat', 'tb-new-chat']) $(id).addEventListener('click', newChat);
   $('project-filter').addEventListener('input', renderProjects);
@@ -1430,6 +1648,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   new ResizeObserver(updateScrollButton).observe(transcript());
   $('refresh-sessions').addEventListener('click', () => window.sui.command({ type: 'list_sessions' }).catch(() => {}));
   $('send').addEventListener('click', () => send());
+  $('mcp-button').addEventListener('click', () => window.SuiUI.openDialog($('mcp-dialog')));
+  $('close-mcp').addEventListener('click', () => window.SuiSettings.back('mcp-dialog'));
+  $('mcp-done').addEventListener('click', () => window.SuiSettings.back('mcp-dialog'));
+  window.SuiMission.setup(resumeMission);
   $('run-mission').addEventListener('click', () => send(true));
   $('composer-execution').addEventListener('change', () => { state.conversationMode = $('composer-execution').value; renderMissionMode(); refreshMissionInfo(); });
   $('refresh-mission').addEventListener('click', refreshMissionInfo);
@@ -1476,5 +1698,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   const saved = await window.sui.restore();
   if (saved) await connect(saved.target, saved.session, null, { draft: saved.conversation });
   else if (state.projects.length) await connect(state.projects[0], 'latest');
-  else showDialog();
+  else {
+    document.querySelector('input[name="kind"][value="local"]').checked = true;
+    showDialog();
+  }
 });

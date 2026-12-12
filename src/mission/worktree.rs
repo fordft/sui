@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Mutating ops serialize here — a 2-task wave issues `worktree add` /
+/// Mutating ops serialize here — a parallel wave issues `worktree add` /
 /// `branch -D` / `merge` concurrently and they contend on .git/worktrees
 /// metadata + ref locks. The ops are milliseconds; the parallel part is
 /// the agent run, which stays unlocked. Read-only ops don't take it.
@@ -26,7 +26,7 @@ async fn git(repo: &Path, args: &[&str]) -> Result<String> {
     // before they can finish a commit after the mission reports cancellation.
     let _group = GitGroup(child.id());
     let out = child.wait_with_output().await.context("wait for git")?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
@@ -34,7 +34,10 @@ async fn git(repo: &Path, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(stdout.trim().to_string())
+    if args.contains(&"-z") {
+        return String::from_utf8(out.stdout).context("Mission needs UTF-8 filenames");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 struct GitGroup(Option<u32>);
@@ -64,14 +67,21 @@ pub async fn preflight(repo: &Path) -> Result<String> {
 
 /// Resolve any ref to a commit sha.
 pub async fn git_rev(repo: &Path, r: &str) -> Result<String> {
-    git(repo, &["rev-parse", &format!("{r}^{{commit}}")]).await
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{r}^{{commit}}"),
+        ],
+    )
+    .await
 }
 
-/// `git worktree add -b <branch> <path> <base>`; deletes a stale branch
-/// of the same name first (re-dispatch after escalation reuses names).
+/// Refuse a name collision. A preexisting branch may still hold user work.
 pub async fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
     let _g = WRITE_LOCK.lock().await;
-    let _ = git(repo, &["branch", "-D", branch]).await;
     git(
         repo,
         &[
@@ -102,14 +112,159 @@ pub async fn commit_all(wt: &Path, msg: &str) -> Result<String> {
 
 /// Files changed vs `base` in a worktree (staged or not).
 pub async fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
-    let out = git(wt, &["diff", "--name-only", base]).await?;
-    let mut v: Vec<String> = out.lines().map(|s| s.to_string()).collect();
-    // untracked files count too
-    let untracked = git(wt, &["ls-files", "--others", "--exclude-standard"]).await?;
-    v.extend(untracked.lines().map(|s| s.to_string()));
-    v.sort();
-    v.dedup();
-    Ok(v)
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        base,
+        "--",
+    ];
+    let (files, untracked) = tokio::try_join!(
+        git(wt, &args),
+        git(wt, &["ls-files", "--others", "--exclude-standard", "-z"]),
+    )?;
+    let mut names: Vec<String> = files
+        .split_terminator('\0')
+        .chain(untracked.split_terminator('\0'))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// A gate or auditor may inspect a candidate, never replace or dirty it.
+pub async fn verify_tip(wt: &Path, expected: &str) -> Result<()> {
+    anyhow::ensure!(
+        head(wt).await? == expected,
+        "candidate commit moved during verification"
+    );
+    anyhow::ensure!(
+        git(wt, &["status", "--porcelain", "-z"]).await?.is_empty(),
+        "candidate files changed during verification"
+    );
+    Ok(())
+}
+
+pub async fn tree(repo: &Path, commit: &str) -> Result<String> {
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^{{tree}}"),
+        ],
+    )
+    .await
+}
+
+/// Hydrate only the worker's committed tree. The new branch always starts
+/// at this run's verified base and never merges the old branch history.
+pub async fn restore_tree(wt: &Path, from: &str, to: &str, base: &str) -> Result<()> {
+    let same = tree(wt, from).await? == tree(wt, base).await?;
+    let _g = WRITE_LOCK.lock().await;
+    if same {
+        git(wt, &["read-tree", "--reset", "-u", to]).await?;
+    } else {
+        // An upstream task may have been repaired since this worker ran.
+        // Carry over only its committed difference, preserving the new base.
+        git(
+            wt,
+            &["read-tree", "-m", "--aggressive", "-u", from, base, to],
+        )
+        .await?;
+        anyhow::ensure!(
+            git(wt, &["ls-files", "-u"]).await?.is_empty(),
+            "checkpoint conflicts with repaired dependencies"
+        );
+    }
+    Ok(())
+}
+
+/// Check paths against the immutable base, before a worker can add
+/// a new file that happens to match a requested path.
+pub async fn verify_trusted(repo: &Path, base: &str, paths: &[String]) -> Result<()> {
+    for item in paths {
+        git(repo, &["cat-file", "-e", &format!("{base}:{item}")])
+            .await
+            .with_context(|| format!("trusted path is absent from base: {item}"))?;
+    }
+    Ok(())
+}
+
+/// A clean final diff alone does not prove that earlier commits on the
+/// branch stayed within the contract. Check pre-committed work as well.
+pub async fn verify_worker_history(wt: &Path, base: &str, owned: &[String]) -> Result<()> {
+    let tip = head(wt).await?;
+    if tip == base {
+        return Ok(());
+    }
+    git(wt, &["merge-base", "--is-ancestor", base, &tip])
+        .await
+        .context("worker moved away from its assigned base")?;
+    let range = format!("{base}..{tip}");
+    anyhow::ensure!(
+        git(wt, &["rev-list", "--merges", "-1", &range])
+            .await?
+            .is_empty(),
+        "worker merged another branch into its task"
+    );
+    let paths = git(
+        wt,
+        &[
+            "log",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &range,
+            "--",
+        ],
+    )
+    .await?;
+    anyhow::ensure!(
+        paths
+            .split_terminator('\0')
+            .filter(|s| !s.is_empty())
+            .all(|f| super::plan::path_owned(f, owned)),
+        "worker commit history contains out-of-scope paths"
+    );
+    Ok(())
+}
+
+pub async fn verification_tree(
+    repo: &Path,
+    path: &Path,
+    sha: &str,
+    base: &str,
+    trusted: &[String],
+) -> Result<()> {
+    verify_trusted(repo, base, trusted).await?;
+    let _g = WRITE_LOCK.lock().await;
+    git(
+        repo,
+        &["worktree", "add", "--detach", &path.to_string_lossy(), sha],
+    )
+    .await?;
+    for item in trusted {
+        git(
+            path,
+            &[
+                "--literal-pathspecs",
+                "restore",
+                "--source",
+                base,
+                "--worktree",
+                "--",
+                item,
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Diff base..wt (bounded by caller).

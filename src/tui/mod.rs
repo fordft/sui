@@ -5,6 +5,7 @@
 //! Rendering is capped at ~30fps and only happens when state is dirty.
 
 pub mod app;
+mod chrome;
 pub mod commands;
 pub mod draw;
 pub mod fx;
@@ -12,6 +13,7 @@ pub mod gfx;
 pub mod hero;
 pub mod layout;
 pub mod runner;
+pub mod settings;
 pub mod slime;
 pub mod text;
 pub mod theme;
@@ -52,9 +54,9 @@ enum Ctl {
     LoginDone(u64, Result<(), String>),
     Models(u64, Result<Vec<ModelInfo>, String>),
     ProbeDone(String, Result<provider::Probe, String>),
-    ProfileSaved,
-    Diff(String),
+    Diff(u64, Option<String>, String),
     WebTest(Result<String, String>),
+    Missions(u64, Result<mission::persistence::Recent, String>),
     Sessions(u64, Result<Vec<crate::session::Summary>, String>),
     Resumed(Result<Box<(crate::session::SavedSession, Profile, PathBuf)>, String>),
 }
@@ -97,8 +99,9 @@ fn run_dir() -> PathBuf {
     let d = std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(format!(
-            ".local/share/sui/runs/tui-{ts}-{}",
-            std::process::id()
+            ".local/share/sui/runs/tui-{ts}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
         ));
     let _ = std::fs::create_dir_all(&d);
     d
@@ -110,10 +113,13 @@ pub struct Solo {
     tx: UnboundedSender<SoloCommand>,
     sig: String, // profile+model signature; change → respawn
     pub conversation_id: String,
+    pub(crate) mcp: crate::mcp::Registry,
 }
 enum SoloCommand {
     Turn(SoloTask),
     Mission(Box<mission::MissionCfg>),
+    PauseMcp(String, bool),
+    BackgroundResult(serde_json::Value),
 }
 
 struct SoloTask {
@@ -200,7 +206,25 @@ impl Solo {
             .is_ok()
     }
 
-    pub fn run_mission(&self, cfg: mission::MissionCfg) -> bool {
+    pub(crate) fn pause_mcp(&mut self, alias: &str, paused: bool) -> Result<()> {
+        self.mcp.pause(alias, paused)?;
+        self.tx
+            .send(SoloCommand::PauseMcp(alias.into(), paused))
+            .map_err(|_| anyhow::anyhow!("agent session closed"))
+    }
+
+    // Queue behind any current turn to avoid splicing into a tool exchange.
+    pub(crate) fn background_result(&self, dir: &str, result: &serde_json::Value) -> Result<()> {
+        self.tx
+            .send(SoloCommand::BackgroundResult(serde_json::json!({
+                "run_dir": dir, "branch":result["branch"], "accepted_sha":result["accepted_sha"],
+                "outcome":result["outcome"]
+            })))
+            .map_err(|_| anyhow::anyhow!("agent session closed"))
+    }
+
+    pub fn run_mission(&self, mut cfg: mission::MissionCfg) -> bool {
+        cfg.options.mcp = Some(self.mcp.clone());
         self.tx.send(SoloCommand::Mission(Box::new(cfg))).is_ok()
     }
 }
@@ -230,6 +254,7 @@ pub fn spawn_solo(
             let (tx, _) = unbounded_channel();
             Solo {
                 conversation_id: String::new(),
+                mcp: Default::default(),
                 tx,
                 sig: String::new(),
             }
@@ -285,6 +310,7 @@ pub fn start_solo_with_continuation(
     let conversation_id = saved
         .map(|s| s.header.session_id.clone())
         .unwrap_or_else(|| format!("sui-{:032x}", rand::random::<u128>()));
+    let mcp = crate::mcp::Registry::load(None)?;
     let mut agent = Agent::new(
         Provider::from_profile(&prof),
         ToolContext {
@@ -321,7 +347,8 @@ pub fn start_solo_with_continuation(
                 .as_ref()
                 .map(|k| context::sha256_hex(k.as_bytes())),
         },
-    );
+    )
+    .with_mcp(mcp.clone());
     agent.enable_mission_discussion();
     agent.set_quiet(true);
     agent.wire_ui(sink.clone(), cancel, flag.clone(), Some(session.clone()));
@@ -357,6 +384,20 @@ pub fn start_solo_with_continuation(
                 images,
             } = match command {
                 SoloCommand::Turn(task) => task,
+                SoloCommand::PauseMcp(alias, paused) => {
+                    agent.pause_mcp(&alias, paused);
+                    continue;
+                }
+                SoloCommand::BackgroundResult(result) => {
+                    agent.observe_runtime(mission::chat::summary(
+                        result["outcome"].as_str().unwrap_or("interrupted"),
+                        result["branch"].as_str(),
+                        result["accepted_sha"].as_str(),
+                        std::path::Path::new(result["run_dir"].as_str().unwrap_or_default()),
+                    ));
+                    agent.jlog("mission_result", result);
+                    continue;
+                }
                 SoloCommand::Mission(cfg) => {
                     run_interactive_mission(&mut agent, *cfg, &sink).await;
                     continue;
@@ -411,6 +452,7 @@ pub fn start_solo_with_continuation(
         }
     });
     Ok(Solo {
+        mcp,
         tx,
         sig,
         conversation_id,
@@ -423,36 +465,54 @@ async fn run_interactive_mission(agent: &mut Agent, mut cfg: mission::MissionCfg
     let run = cfg.run;
     let dir = cfg.run_dir.clone();
     let request = cfg.objective.clone();
-    let objective = agent.mission_objective(&request);
+    let resuming = cfg.options.resume.is_some();
+    // Supervisor::start supplies the immutable checkpoint objective. New
+    // discussion and an unsent draft never become part of a resumed job.
+    let objective = if resuming {
+        Ok(request.clone())
+    } else {
+        agent.mission_objective(&request)
+    };
     agent.set_run_id(run);
     agent.set_mission_chat(true);
     agent.jlog(
         "task",
-        serde_json::json!({"task":request,"run":run,"mode":"mission-run"}),
+        serde_json::json!({"task":request,"run":run,"mode": if resuming {"mission-resume"} else {"mission-run"}}),
     );
     agent.jlog("turn_start", serde_json::json!({"run":run}));
     agent.push_user(&format!("The user requested Mission execution: {request}"));
     let result = match objective {
         Ok(objective) => {
             cfg.objective = objective;
-            let (tx, mut rx) = unbounded_channel();
-            cfg.events = Some(tx);
-            let out = sink.clone();
-            let forward = tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if !matches!(event, UiEvent::RunDone { .. }) {
-                        let _ = out.send(event);
+            if cfg.options.persistent.is_some() {
+                agent.jlog(
+                    "mission_checkpoint",
+                    serde_json::json!({"run":run,"outcome":"interrupted","run_dir":dir}),
+                );
+            }
+            if cfg.options.background {
+                mission::background::launch(&cfg).await.map(|()| None)
+            } else {
+                let (tx, mut rx) = unbounded_channel();
+                cfg.events = Some(tx);
+                let out = sink.clone();
+                let forward = tokio::spawn(async move {
+                    while let Some(event) = rx.recv().await {
+                        if !matches!(event, UiEvent::RunDone { .. }) {
+                            let _ = out.send(event);
+                        }
                     }
-                }
-            });
-            let result = mission::run(cfg).await;
-            let _ = forward.await;
-            result
+                });
+                let result = mission::run(cfg).await;
+                let _ = forward.await;
+                result.map(Some)
+            }
         }
         Err(error) => Err(error),
     };
     let (outcome, branch, sha) = match result {
-        Ok(report) => (report.outcome, report.branch, report.accepted_sha),
+        Ok(None) => ("background".to_string(), None, None),
+        Ok(Some(report)) => (report.outcome, report.branch, report.accepted_sha),
         Err(error) => (format!("error: {error:#}"), None, None),
     };
     agent.observe_runtime(mission::chat::summary(
@@ -509,6 +569,14 @@ pub fn resolve_to_profile(app: &App, name: &str) -> Option<Profile> {
     })
 }
 
+pub fn resolve_role_profile(app: &App, role: Role) -> Option<Profile> {
+    let mut profile = resolve_to_profile(app, &app.role_profile(role)?)?;
+    if let Some(model) = settings::role_model(&app.ui, role) {
+        profile.model = model.to_owned();
+    }
+    Some(profile)
+}
+
 pub async fn run(force_mission: bool, yolo: bool) -> Result<()> {
     run_with_resume(force_mission, yolo, None, None).await
 }
@@ -519,16 +587,58 @@ pub async fn run_with_resume(
     resume: Option<String>,
     workspace: Option<PathBuf>,
 ) -> Result<()> {
+    launch(Launch {
+        force_mission,
+        yolo,
+        resume,
+        workspace,
+        ..Default::default()
+    })
+    .await
+}
+
+#[derive(Default)]
+pub struct Launch {
+    pub force_mission: bool,
+    pub yolo: bool,
+    pub resume: Option<String>,
+    pub workspace: Option<PathBuf>,
+    pub draft: Option<String>,
+    pub settings: bool,
+    pub profile: Option<String>,
+}
+
+pub async fn launch(options: Launch) -> Result<()> {
+    let Launch {
+        force_mission,
+        yolo,
+        resume,
+        workspace,
+        draft,
+        settings,
+        profile,
+    } = options;
     if !std::io::stdin().is_terminal() {
         anyhow::bail!("sui tui needs a terminal");
     }
-    let workspace = workspace
-        .or_else(|| config::load_ui().workspace.map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from("."));
-
+    let mut ui = config::read_ui()?;
+    let workspace = config::ui_workspace(workspace, &ui)?;
     config::validate_native_config(None, &workspace)?;
+    let profiles = config::profiles(None)?;
+    if let Some(ref name) = profile {
+        anyhow::ensure!(
+            profiles.contains_key(name),
+            "Unknown profile '{name}'. Open sui settings to choose or add a provider."
+        );
+        anyhow::ensure!(
+            resume.is_none(),
+            "Resume uses the saved profile. Omit --profile or start a new chat."
+        );
+        ui.solo_profile = Some(name.clone());
+        ui.orchestrator_profile = Some(name.clone());
+        ui.orchestrator_model = None;
+        ui.solo_model = None;
+    }
 
     // terminal init + panic-safe restore
     enable_raw_mode().context("raw mode")?;
@@ -545,7 +655,18 @@ pub async fn run_with_resume(
 
     let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut jdir = run_dir();
-    let mut app = App::new(workspace.clone());
+    let mut app = App::with_state(workspace.clone(), profiles, ui);
+    if settings {
+        app.tab = Tab::Settings;
+        app.modal = None;
+    }
+    if let Some(text) = draft {
+        app.input.set(&transcript::clean(&text));
+        app.status = "Draft · Enter to send".into();
+    }
+    if profile.is_some() {
+        app.status = "Temporary chat profile · workers keep their own settings".into();
+    }
     if app.mouse {
         let _ = out.write_all(MOUSE_ON.as_bytes());
     }
@@ -555,6 +676,7 @@ pub async fn run_with_resume(
         app.sidebar = true;
         app.ui.mode = Some("mission".into());
     }
+    let mut previous_ui = app.ui.clone();
     if yolo {
         app.auto.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -635,7 +757,11 @@ pub async fn run_with_resume(
                         Ctl::LoginPrompt(request,prompt) => app.login_prompt(request,prompt),
                         Ctl::LoginDone(request,result) => {
                             if login_job.as_ref().is_some_and(|j| j.request == request) {
-                                if result.is_ok() {app.profiles = config::profiles(None).unwrap_or_else(|_| app.profiles.clone());}
+                                if result.is_ok() {
+                                    if let Ok(profiles) = config::profiles(None) {
+                                        app.replace_profiles(profiles);
+                                    }
+                                }
                                 app.login_finished(request,result);
                                 login_job = None;
                             }
@@ -645,17 +771,20 @@ pub async fn run_with_resume(
                             Err(e) => app.models_loaded(request, vec![], Some(e)),
                         },
                         Ctl::ProbeDone(n, r) => app.probe_done(&n, r),
-                        Ctl::ProfileSaved => {
-                            app.profiles = config::profiles(None).unwrap_or_default();
+                        Ctl::Diff(run, sha, s) => {
+                            if run == app.next_run && sha == app.accepted_sha { app.diff_text=s; }
+                            else { app.diff_stale=true; }
                         }
-                        Ctl::Diff(s) => app.diff_text = s,
+                        Ctl::Missions(request, rows) => app.missions_loaded(request, rows),
                         Ctl::Sessions(request, rows) => app.sessions_loaded(request, rows),
                         Ctl::Resumed(result) => {
                             app.resume_pending = false;
                             match result {
                                 Ok(data) => {
                                     let (saved, profile, dir) = *data;
-                                    if app.workspace != saved.header.workspace || resolve_to_profile(&app, &profile.name).map(|mut current| {
+                                    let current_role = resolve_role_profile(&app,saved_role(&saved));
+                                    let current_profile = current_role.filter(|p|p.name==profile.name).or_else(||resolve_to_profile(&app,&profile.name));
+                                    if app.workspace != saved.header.workspace || current_profile.map(|mut current| {
                                         if let Some(enabled) = saved.header.image_input { current.image_input = enabled; }
                                         if current.transport == config::Transport::Chatgpt { current.model = saved.header.model.clone(); }
                                         if saved.header.reasoning_effort.is_some() { current.reasoning_effort = saved.header.reasoning_effort; }
@@ -670,9 +799,9 @@ pub async fn run_with_resume(
                                             if let Some(p) = app.profiles.get_mut(&profile.name) {
                                                 p.reasoning_effort = profile.reasoning_effort;
                                                 p.image_input = Some(profile.image_input);
-                                                if profile.transport == config::Transport::Chatgpt { p.model = Some(profile.model.clone()); }
                                             }
                                             app.restore_saved(&saved, &profile.name, dir.clone());
+                                            previous_ui = app.ui.clone();
                                             solo = Some(new_solo);
                                             jdir = dir;
                                         }
@@ -705,27 +834,15 @@ pub async fn run_with_resume(
             app.diff_stale = false;
             let ws = workspace.clone();
             let tx = ctl_tx.clone();
+            let run = app.next_run;
+            let sha = app.accepted_sha.clone();
+            let base = app.candidate_base.clone();
             tokio::spawn(async move {
-                let out = tokio::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&ws)
-                    .args(["status", "--porcelain"])
-                    .output()
-                    .await;
-                let diff = tokio::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&ws)
-                    .args(["diff", "--stat", "HEAD"])
-                    .output()
-                    .await;
-                let mut s = String::new();
-                if let Ok(o) = out {
-                    s.push_str(&String::from_utf8_lossy(&o.stdout));
-                }
-                if let Ok(o) = diff {
-                    s.push_str(&String::from_utf8_lossy(&o.stdout));
-                }
-                let _ = tx.send(Ctl::Diff(s));
+                let pair = base.as_deref().zip(sha.as_deref());
+                let text = mission::review::changes(&ws, pair)
+                    .await
+                    .unwrap_or_else(|e| format!("Review unavailable · {e}"));
+                let _ = tx.send(Ctl::Diff(run, sha, text));
             });
         }
 
@@ -778,6 +895,17 @@ pub async fn run_with_resume(
                     }
                 }
                 Effect::Quit => quit = true,
+                Effect::ListMissions { request } => {
+                    let tx = ctl_tx.clone();
+                    let workspace = app.workspace.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            mission::persistence::recent(&crate::session::runs_root(), &workspace)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Ctl::Missions(request, result));
+                    });
+                }
                 Effect::ListSessions { request } => {
                     let tx = ctl_tx.clone();
                     let workspace = app.workspace.clone();
@@ -803,11 +931,15 @@ pub async fn run_with_resume(
                         .keys()
                         .filter_map(|n| resolve_to_profile(&app, n))
                         .collect();
+                    let conversation_roles =
+                        [Role::Solo, Role::Orchestrator].map(|r| resolve_role_profile(&app, r));
                     let tx = ctl_tx.clone();
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(move || -> Result<_> {
                             let saved = crate::session::SavedSession::load(&crate::session::runs_root(), &id, &workspace)?;
+                            let active = &conversation_roles[usize::from(saved_role(&saved)==Role::Orchestrator)];
                             let mut matches = profiles.into_iter().map(|mut p| {
+                                if let Some(role) = active.as_ref().filter(|r| r.name == p.name) { p.model = role.model.clone(); }
                                 if let Some(enabled) = saved.header.image_input { p.image_input = enabled; }
                                 if p.transport == config::Transport::Chatgpt { p.model = saved.header.model.clone(); }
                                 if saved.header.reasoning_effort.is_some() { p.reasoning_effort = saved.header.reasoning_effort; }
@@ -831,9 +963,7 @@ pub async fn run_with_resume(
                     } else {
                         Role::Solo
                     };
-                    let prof = app
-                        .role_profile(role)
-                        .and_then(|name| resolve_to_profile(&app, &name));
+                    let prof = resolve_role_profile(&app, role);
                     if let Some(p) = prof {
                         let sig = solo_signature(&p);
                         if solo.as_ref().map(|s| &s.sig) != Some(&sig) {
@@ -885,17 +1015,25 @@ pub async fn run_with_resume(
                         });
                     }
                 }
-                Effect::RunMission { task, run } => {
+                Effect::RunMission { task, run, resume } => {
+                    let resume = match resume
+                        .map(|id| mission::persistence::resolve(&crate::session::runs_root(), &id))
+                        .transpose()
+                    {
+                        Ok(dir) => dir,
+                        Err(e) => {
+                            app.apply_event(UiEvent::RunDone {
+                                run,
+                                outcome: format!("error: {e}"),
+                                accepted_sha: None,
+                            });
+                            continue;
+                        }
+                    };
                     let workspace = app.workspace.clone();
-                    let control = app
-                        .role_profile(Role::Orchestrator)
-                        .and_then(|n| resolve_to_profile(&app, &n));
-                    let worker = app
-                        .role_profile(Role::Worker)
-                        .and_then(|n| resolve_to_profile(&app, &n));
-                    let auditor = app
-                        .role_profile(Role::Auditor)
-                        .and_then(|n| resolve_to_profile(&app, &n));
+                    let control = resolve_role_profile(&app, Role::Orchestrator);
+                    let worker = resolve_role_profile(&app, Role::Worker);
+                    let auditor = resolve_role_profile(&app, Role::Auditor);
                     match (control, worker) {
                         (Some(control), Some(worker)) => {
                             let sig = solo_signature(&control);
@@ -918,13 +1056,37 @@ pub async fn run_with_resume(
                             let mission_dir = jdir.join(format!("mission-{run}"));
                             app.run_dir = Some(mission_dir.clone());
                             let cfg = mission::MissionCfg {
+                                options: mission::Options {
+                                    persistent: app
+                                        .ui
+                                        .persistent_minutes
+                                        .or_else(|| resume.as_ref().map(|_| 60))
+                                        .map(|m| mission::Budget {
+                                            seconds: m.saturating_mul(60),
+                                            requests: app
+                                                .ui
+                                                .mission_requests
+                                                .unwrap_or(mission::persistence::DEFAULT_REQUESTS),
+                                        }),
+                                    acceptance: if resume.is_some() {
+                                        vec![]
+                                    } else {
+                                        app.ui.acceptance.clone()
+                                    },
+                                    resume,
+                                    ..Default::default()
+                                },
                                 repo: workspace,
                                 run_dir: mission_dir,
                                 control,
                                 worker,
                                 auditor,
                                 objective: task,
-                                max_workers: app.ui.worker_count.unwrap_or(1).clamp(1, 2),
+                                max_workers: app
+                                    .ui
+                                    .worker_count
+                                    .unwrap_or(1)
+                                    .clamp(1, mission::MAX_WORKERS),
                                 session: format!("tui-{:032x}", rand::random::<u128>()),
                                 keep_worktrees: false,
                                 request_timeout: Duration::from_millis(al.request_timeout_ms),
@@ -959,6 +1121,7 @@ pub async fn run_with_resume(
                 }
                 Effect::SaveProfile {
                     name,
+                    keep_key,
                     base_url,
                     model,
                     key_env,
@@ -966,26 +1129,33 @@ pub async fn run_with_resume(
                     store,
                     kind,
                 } => {
-                    // Store::ConfigFile persists the key inline; other
-                    // stores keep it out of the file
-                    let inline = if store == app::Store::ConfigFile {
-                        key.clone()
-                    } else {
-                        None
+                    let credential = match (&key, store) {
+                        (Some(value), app::Store::ConfigFile) => config::ProfileKey::Inline(value),
+                        (Some(_), app::Store::Keychain) if app.keyring_ok => {
+                            config::ProfileKey::Keyring
+                        }
+                        (None, _) if keep_key => config::ProfileKey::Keep,
+                        _ => config::ProfileKey::Clear,
                     };
-                    match config::save_profile(
-                        &name,
-                        &base_url,
-                        &model,
-                        key_env.as_deref(),
-                        inline.as_deref(),
-                        kind.as_deref(),
-                    ) {
+                    match config::global_path().and_then(|path| {
+                        config::write_profile(
+                            &path,
+                            &name,
+                            &base_url,
+                            &model,
+                            key_env.as_deref(),
+                            credential,
+                            kind.as_deref(),
+                        )
+                    }) {
                         Ok(()) => {
                             let note = match (&key, store) {
                                 (Some(k), app::Store::Keychain) if app.keyring_ok => {
-                                    match keyring::Entry::new("sui", &name)
-                                        .and_then(|e| e.set_password(k))
+                                    match keyring::Entry::new(
+                                        "sui",
+                                        &app::provider_slot(&name, &base_url),
+                                    )
+                                    .and_then(|e| e.set_password(k))
                                     {
                                         Ok(()) => "key → OS keyring",
                                         Err(_) => "keyring write failed — key is session-only",
@@ -998,16 +1168,82 @@ pub async fn run_with_resume(
                                     "key → config file (plaintext)"
                                 }
                                 (Some(_), app::Store::Session) => "key → session only",
-                                (None, _) => "no key",
+                                (None, _) if keep_key => "kept saved credentials",
+                                (None, _) if key_env.is_some() => "uses environment variable",
+                                (None, _) => "saved",
                             };
-                            if let Some(k) = key {
-                                app.session_keys.insert(name.clone(), k);
-                            }
-                            app.status = format!("saved {name} · {note}");
-                            let _ = ctl_tx.send(Ctl::ProfileSaved);
+                            app.status = match config::profiles(None) {
+                                Ok(profiles) => {
+                                    app.replace_profiles(profiles);
+                                    if !keep_key {
+                                        app.session_keys.remove(&name);
+                                    }
+                                    if let Some(k) = key {
+                                        if app.matches_server(&name, &base_url) {
+                                            app.session_keys.insert(name.clone(), k);
+                                            format!("saved {name} · {note}")
+                                        } else {
+                                            format!("{name} changed in another window. Reopen the provider to check it.")
+                                        }
+                                    } else {
+                                        format!("saved {name} · {note}")
+                                    }
+                                }
+                                Err(_) => {
+                                    format!("Saved {name}. Check the config file before reloading.")
+                                }
+                            };
                         }
                         Err(e) => app.status = format!("save failed: {e:#}"),
                     }
+                }
+                Effect::ShowMcp => {
+                    let registry = solo
+                        .as_ref()
+                        .map(|s| Ok(s.mcp.clone()))
+                        .unwrap_or_else(|| crate::mcp::Registry::load(None));
+                    let text = match registry {
+                        Ok(registry) => {
+                            let mut inventory = String::new();
+                            for s in registry.inventory() {
+                                let tools = s["tools"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>();
+                                let more = s["omitted"].as_u64().unwrap_or(0);
+                                inventory.push_str(&format!(
+                                    "{} · {} · {} · {}s\n  {}{}\n\n",
+                                    s["name"].as_str().unwrap(),
+                                    s["transport"].as_str().unwrap(),
+                                    s["access"].as_str().unwrap(),
+                                    s["timeout_seconds"],
+                                    if tools.is_empty() {
+                                        "No tool filter".into()
+                                    } else {
+                                        tools.join(", ")
+                                    },
+                                    if more > 0 {
+                                        format!(" (+{more} more)")
+                                    } else {
+                                        String::new()
+                                    }
+                                ));
+                            }
+                            if inventory.is_empty() {
+                                inventory.push_str("No MCP servers configured.\n\n");
+                            }
+                            inventory.push_str("Manage servers with sui mcp add --help or sui mcp remove NAME. Start a new session to load changes. This list never starts or contacts a server.");
+                            inventory
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    app.modal = Some(app::Modal::View {
+                        title: "MCP servers".into(),
+                        text,
+                        scroll: 0,
+                    });
                 }
                 Effect::ExportRun => {
                     match app
@@ -1049,8 +1285,10 @@ pub async fn run_with_resume(
                     }
                 }
                 Effect::SaveUi => {
-                    if let Err(e) = config::save_ui(&app.ui) {
-                        app.status = format!("save ui: {e:#}");
+                    if let Err(e) = config::save_ui_changes(&previous_ui, &app.ui) {
+                        app.status = format!("Not saved: {e:#}");
+                    } else {
+                        previous_ui = app.ui.clone();
                     }
                 }
                 Effect::FetchModels {

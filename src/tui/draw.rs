@@ -5,7 +5,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use super::app::*;
@@ -18,7 +18,7 @@ fn dim(app: &App) -> Style {
 fn acc(app: &App) -> Style {
     Style::default().fg(app.theme().accent)
 }
-fn panel(app: &App) -> Block<'static> {
+pub(super) fn panel(app: &App) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
@@ -36,107 +36,27 @@ pub fn draw(f: &mut Frame, app: &App) {
     let ms = super::slime::clock(app);
     let wall = super::slime::now_ms();
     f.render_widget(Block::default().style(app.theme().base()), area);
-    super::fx::backdrop(f.buffer_mut(), area, app.theme());
-    let ws = app
-        .workspace
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("?");
-    let mode = if app.mode == Mode::Mission {
-        "Mission"
-    } else {
-        "Solo"
-    };
-    let state =
-        if matches!(app.modal, Some(Modal::Permission { .. })) || !app.pending_perms.is_empty() {
-            "APPROVAL".to_string()
-        } else if app.running {
-            match app.started {
-                Some(started) => format!(
-                    "{} RUNNING {}s",
-                    super::slime::spinner(ms),
-                    started.elapsed().as_secs()
-                ),
-                None => "RUNNING".into(),
-            }
-        } else {
-            "IDLE".into()
-        };
-    let auto = if app.auto.load(std::sync::atomic::Ordering::Relaxed) {
-        "AUTO · "
-    } else {
-        ""
-    };
-    let nav = if area.width < 70 {
-        format!(" {} ▾ ^P ", app.tab.name())
-    } else {
-        format!(" {} ▾  Commands ^P ", app.tab.name())
-    };
-    let nav_width = unicode_width::UnicodeWidthStr::width(nav.as_str()) as u16;
-    let header = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(nav_width.min(area.width / 2)),
-    ])
-    .split(layout.header);
-    // Status comes before the workspace so AUTO survives ordinary narrow widths.
-    let status_color = if !auto.is_empty() {
-        app.theme().warning
-    } else if app.mode == Mode::Mission {
-        app.theme().mission
-    } else {
-        app.theme().muted
-    };
-    let mut head = vec![Span::styled(
-        format!(" {} ", super::slime::face(super::slime::mood(app), ms)),
-        Style::default().fg(super::slime::lerp(
-            app.theme().accent,
-            app.theme().glow,
-            super::slime::pulse(ms, 2400),
-        )),
-    )];
-    // One span on purpose: "SUI" stays a contiguous run in the terminal stream.
-    head.push(Span::styled(
-        "SUI",
-        Style::default()
-            .fg(super::slime::lerp(
-                app.theme().accent,
-                app.theme().glow,
-                super::slime::pulse(ms + 1200, 2400),
-            ))
-            .add_modifier(Modifier::BOLD),
-    ));
-    head.push(Span::styled(
-        format!(" {auto}{mode} · "),
-        Style::default().fg(status_color),
-    ));
-    if app.running && app.anim.motion != super::fx::Motion::Off {
-        head.extend(super::fx::shimmer(
-            &state,
-            status_color,
-            app.theme().glow,
-            ms,
-        ));
-    } else {
-        head.push(Span::styled(state, Style::default().fg(status_color)));
+    // Configuration is a single page. No hero, transcript or mouse targets
+    // from the previous page should be visible through a form.
+    if let Some(
+        m @ (Modal::Provider(_)
+        | Modal::Picker(_)
+        | Modal::Login(_)
+        | Modal::Text { .. }
+        | Modal::ConfirmLocalAccess),
+    ) = &app.modal
+    {
+        draw_modal(f, app, m, area);
+        clip_hits(app, area);
+        return;
     }
-    head.push(Span::styled(format!("  {ws}"), dim(app)));
-    f.render_widget(Paragraph::new(Line::from(head)), header[0]);
-    f.render_widget(
-        Paragraph::new(nav)
-            .style(acc(app))
-            .alignment(ratatui::layout::Alignment::Right),
-        header[1],
-    );
-    app.hits.borrow_mut().push(HitZone {
-        x: header[1].x,
-        y: header[1].y,
-        w: header[1].width,
-        h: header[1].height,
-        hit: Hit::Commands,
-    });
-
+    super::fx::backdrop(f.buffer_mut(), area, app.theme());
+    super::chrome::header(f, app, layout.header, ms);
     match app.tab {
         Tab::Chat => {
+            if let Some(r) = layout.completion {
+                super::chrome::completion(f, app, r);
+            }
             draw_chat(f, app, layout.content);
             if let Some(lane) = layout.lane {
                 super::runner::draw(f, app, lane);
@@ -148,7 +68,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Tab::Settings => draw_settings(f, app, layout.content),
     }
     if let Some(side) = layout.sidebar {
-        draw_sidebar(f, app, side);
+        super::chrome::sidebar(f, app, side);
     }
     if app.tab == Tab::Chat {
         let r = layout.composer;
@@ -159,7 +79,23 @@ pub fn draw(f: &mut Frame, app: &App) {
             .cursor_row
             .saturating_sub(height.saturating_sub(1));
         let lines: Vec<Line> = if app.input.is_empty() {
-            vec![Line::from(Span::styled(super::slime::tip(ms), dim(app)))]
+            let hint = if app.running {
+                "Write a follow-up while Sui works…"
+            } else if inner.width < 54 {
+                if app.mode == Mode::Mission {
+                    "Discuss a plan or /run a task…"
+                } else {
+                    "Ask Sui…   / for commands"
+                }
+            } else if app.mode == Mode::Mission {
+                "Discuss a plan, or type /run with your objective…"
+            } else {
+                "Ask Sui to build, fix, or investigate…   / for commands"
+            };
+            vec![Line::from(Span::styled(
+                ellipsize(hint, inner.width as usize),
+                dim(app),
+            ))]
         } else {
             layout
                 .input
@@ -189,11 +125,34 @@ pub fn draw(f: &mut Frame, app: &App) {
             .title(Span::styled(
                 if app.running {
                     " Draft · slime is working "
+                } else if !app.suggestions().is_empty() {
+                    " Find a command "
+                } else if app.mode == Mode::Mission {
+                    " Coordinator "
                 } else {
                     " Message "
                 },
-                dim(app),
+                if app.mode == Mode::Mission {
+                    Style::default().fg(app.theme().mission)
+                } else {
+                    acc(app)
+                },
             ));
+        if !app.running && r.width > 42 {
+            composer = composer.title(
+                Line::from(Span::styled(
+                    if !app.suggestions().is_empty() {
+                        " Enter open "
+                    } else if app.mode == Mode::Mission {
+                        " Enter chat "
+                    } else {
+                        " Enter send "
+                    },
+                    dim(app),
+                ))
+                .right_aligned(),
+            );
+        }
         if layout.input.lines.len() > height && height > 0 {
             composer = composer.title_bottom(
                 Line::from(Span::styled(
@@ -239,23 +198,7 @@ pub fn draw(f: &mut Frame, app: &App) {
             h: r.height,
             hit: Hit::Input,
         });
-        let role = if app.mode == Mode::Mission {
-            Role::Orchestrator
-        } else {
-            Role::Solo
-        };
-        let profile = app
-            .role_profile(role)
-            .unwrap_or_else(|| "no profile — open Settings".into());
-        let model = app
-            .profiles
-            .get(&profile)
-            .and_then(|p| p.model.as_deref())
-            .unwrap_or("—");
-        f.render_widget(
-            Paragraph::new(format!("  {profile} · {model}  /  {mode}")).style(dim(app)),
-            layout.metadata,
-        );
+        super::chrome::metadata(f, app, layout.metadata);
         if app.modal.is_none() && !app.nav && inner.width > 0 && inner.height > 0 {
             f.set_cursor_position((
                 inner.x + layout.input.cursor_col.min(inner.width as usize - 1) as u16,
@@ -303,6 +246,10 @@ pub fn draw(f: &mut Frame, app: &App) {
         }
         draw_modal(f, app, m, area);
     }
+    clip_hits(app, area);
+}
+
+fn clip_hits(app: &App, area: Rect) {
     // No clipped or invisible control may remain clickable after a resize.
     for hit in app.hits.borrow_mut().iter_mut() {
         let r = Rect::new(hit.x, hit.y, hit.w, hit.h).intersection(area);
@@ -315,21 +262,31 @@ pub fn draw(f: &mut Frame, app: &App) {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let compact = area.width < 100;
-    let hint = if app.nav && app.tab == Tab::Chat {
+    let hint = if !app.suggestions().is_empty() {
+        " ↑↓ select · Tab fill · Enter open · Esc close"
+    } else if app.nav && app.tab == Tab::Chat {
         if compact {
             " ↑↓ select · Enter expand · v details · Esc input"
         } else {
             " ↑↓ select · Enter expand · v details · Esc input · End live"
         }
+    } else if app.tab == Tab::Settings {
+        if app.running {
+            " ↑↓ select · Enter edit · Ctrl+S stop · Esc chat"
+        } else if area.width < 65 {
+            " ←→ section · ↑↓ row · Enter · Esc"
+        } else {
+            " ←→ or Tab section   ↑↓ select   Enter change   Esc back to chat"
+        }
     } else if app.running {
         " Ctrl+S stop · Ctrl+P commands"
     } else if app.tab == Tab::Chat {
         if app.mode == super::app::Mode::Mission {
-            " Enter chat · /run <objective> · ^P commands"
+            " /run <objective> · ^N newline · ^P commands"
         } else if compact {
-            " Enter send · ^N newline · ^P commands"
+            " ^N newline · ^P commands · F1 help"
         } else {
-            " Enter send · Ctrl+N newline · Ctrl+P commands"
+            " Ctrl+N newline · Ctrl+P commands · Ctrl+T views · F1 help"
         }
     } else {
         " Ctrl+T views · Ctrl+P commands · Esc chat"
@@ -399,20 +356,18 @@ fn home_text(
         Mood::Oops => "Oops, that one got squished.",
         Mood::Happy => "Blob-tastic! Anything else?",
         Mood::Sleep => "zzz… poke me to wake up",
+        _ if app.mode == Mode::Mission => "Plan together · verify in worktrees",
         _ => "your squishy coding buddy",
     };
-    let key = Style::default().fg(th.text).bg(th.selection);
-    let chips = Line::from(vec![
-        Span::styled(" Enter ", key),
-        Span::styled(" send   ", Style::default().fg(th.muted)),
-        Span::styled(" ^P ", key),
-        Span::styled(" commands   ", Style::default().fg(th.muted)),
-        Span::styled(" ^N ", key),
-        Span::styled(" newline", Style::default().fg(th.muted)),
-    ]);
+    // The last line is filled with clickable actions after layout.
+    let chips = Line::default();
     let question = Line::from(Span::styled(
-        "What are we building?",
-        Style::default().fg(th.text),
+        if app.mode == Mode::Mission {
+            "What should the team deliver?"
+        } else {
+            "What are we building?"
+        },
+        Style::default().fg(th.text).add_modifier(Modifier::BOLD),
     ));
     let brand = Style::default().add_modifier(Modifier::BOLD);
     if compact {
@@ -535,6 +490,10 @@ fn draw_home(f: &mut Frame, app: &App, a: Rect) {
         }
         lines.extend(home_text(app, mood, true, a.height < 10, ms));
         let r = centered(60, lines.len() as u16, a);
+        if r.height as usize == lines.len() && app.suggestions().is_empty() {
+            *lines.last_mut().unwrap() =
+                super::chrome::home_actions(app, Rect::new(r.x, r.bottom() - 1, r.width, 1));
+        }
         f.render_widget(
             Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
             r,
@@ -556,7 +515,7 @@ fn draw_home(f: &mut Frame, app: &App, a: Rect) {
             && (word == 0 || super::hero::word_cols(word) <= a.width as usize)
     });
     let (hero_rows, word_rows, title, compact) = plan.copied().unwrap_or((0, 0, true, true));
-    let text = home_text(app, mood, title, compact, ms);
+    let mut text = home_text(app, mood, title, compact, ms);
     let total = hero_rows + if word_rows > 0 { word_rows + 1 } else { 0 } + text.len();
     let mut y = a.y + a.height.saturating_sub(total as u16) / 2;
     let centered_x = |cols: u16| a.x + (a.width - cols) / 2;
@@ -575,6 +534,10 @@ fn draw_home(f: &mut Frame, app: &App, a: Rect) {
     let h = (text.len() as u16).min(a.bottom().saturating_sub(y));
     let text_rect = Rect::new(a.x, y, a.width, h);
 
+    if h as usize == text.len() && app.suggestions().is_empty() {
+        *text.last_mut().unwrap() =
+            super::chrome::home_actions(app, Rect::new(a.x, text_rect.bottom() - 1, a.width, 1));
+    }
     if live && app.anim.motion == super::fx::Motion::Full {
         // ambient bubbles rise behind the slime but never behind words
         let mut bubbles = super::hero::bubbles(
@@ -619,9 +582,19 @@ fn draw_home(f: &mut Frame, app: &App, a: Rect) {
         Paragraph::new(text).alignment(ratatui::layout::Alignment::Center),
         text_rect,
     );
-    if fade < 1.0 {
+    if fade < 1.0 && text_rect.height > 1 {
         let screen = f.area();
-        super::fx::fade_in(f.buffer_mut(), text_rect, screen, th, fade);
+        // Keep shortcuts readable during the opening animation.
+        super::fx::fade_in(
+            f.buffer_mut(),
+            Rect {
+                height: 1,
+                ..text_rect
+            },
+            screen,
+            th,
+            fade,
+        );
     }
 }
 
@@ -780,6 +753,17 @@ fn draw_scrolled_panel(f: &mut Frame, app: &App, a: Rect, title: &str, rows: Vec
 fn draw_tasks(f: &mut Frame, app: &App, a: Rect) {
     let width = a.width.saturating_sub(2) as usize;
     let mut rows = Vec::new();
+    if let Some(m) = app.mission_progress {
+        panel_text(
+            &mut rows,
+            &format!(
+                "{} of {} tasks complete · {} of {} requests · {} repairs",
+                m.completed, m.total, m.used, m.limit, m.repairs
+            ),
+            width,
+            acc(app),
+        );
+    }
     if app.tasks.is_empty() {
         panel_text(
             &mut rows,
@@ -795,6 +779,14 @@ fn draw_tasks(f: &mut Frame, app: &App, a: Rect) {
             width,
             acc(app),
         );
+        if !task.objective.is_empty() {
+            panel_text(
+                &mut rows,
+                &format!("  {}", task.objective),
+                width,
+                Style::default(),
+            );
+        }
         let detail = if task.sha.is_empty() {
             format!("  {}", task.owned)
         } else {
@@ -802,8 +794,31 @@ fn draw_tasks(f: &mut Frame, app: &App, a: Rect) {
         };
         panel_text(&mut rows, &detail, width, dim(app));
     }
+    if !app.mission_checks.is_empty() {
+        panel_text(&mut rows, "\nChecks", width, acc(app));
+        if app.checks_omitted > 0 {
+            panel_text(
+                &mut rows,
+                &format!("{} earlier checks in journal", app.checks_omitted),
+                width,
+                dim(app),
+            );
+        }
+        for (pass, text) in &app.mission_checks {
+            panel_text(
+                &mut rows,
+                text,
+                width,
+                Style::default().fg(if *pass {
+                    app.theme().success
+                } else {
+                    app.theme().error
+                }),
+            );
+        }
+    }
     draw_scrolled_panel(f, app, a, "tasks", rows);
-    if app.tasks.is_empty() {
+    if app.tasks.is_empty() && app.mission_checks.is_empty() && app.mission_progress.is_none() {
         nap(f, app, a);
     }
 }
@@ -811,32 +826,52 @@ fn draw_tasks(f: &mut Frame, app: &App, a: Rect) {
 fn draw_changes(f: &mut Frame, app: &App, a: Rect) {
     let width = a.width.saturating_sub(2) as usize;
     let mut rows = Vec::new();
-    if app.changes.is_empty() {
-        panel_text(&mut rows, "no changes recorded", width, dim(app));
+    if app.changes.is_empty() && app.diff_text.is_empty() {
+        panel_text(&mut rows, "No changes recorded", width, dim(app));
     }
-    for change in &app.changes {
-        panel_text(&mut rows, change, width, Style::default());
+    if app.diff_text.is_empty() || app.candidate_base.is_none() || app.accepted_sha.is_none() {
+        for change in &app.changes {
+            panel_text(&mut rows, change, width, Style::default());
+        }
     }
     if let Some(sha) = &app.accepted_sha {
         panel_text(
             &mut rows,
-            &format!("accepted: {sha}"),
+            &format!("Accepted commit · {sha}"),
             width,
             Style::default().fg(app.theme().success),
         );
     }
     if let Some(audit) = &app.audit {
-        panel_text(&mut rows, "\naudit:", width, acc(app));
-        panel_text(&mut rows, audit, width, Style::default());
+        panel_text(&mut rows, audit, width, acc(app));
     }
     if !app.diff_text.is_empty() {
         panel_text(
             &mut rows,
-            "\nworking tree vs HEAD (mission edits live on sui-mission-* branches):",
+            if app.candidate_base.is_some() && app.accepted_sha.is_some() {
+                "\nAccepted Mission · base to verified commit"
+            } else {
+                "\nWorkspace · current changes"
+            },
             width,
             acc(app),
         );
-        panel_text(&mut rows, &app.diff_text, width, Style::default());
+        for line in app.diff_text.lines() {
+            let style = if line.starts_with("+++")
+                || line.starts_with("---")
+                || line.starts_with("@@")
+                || line.starts_with("diff --git ")
+            {
+                acc(app).add_modifier(Modifier::BOLD)
+            } else if line.starts_with('+') {
+                Style::default().fg(app.theme().success)
+            } else if line.starts_with('-') {
+                Style::default().fg(app.theme().error)
+            } else {
+                Style::default()
+            };
+            panel_text(&mut rows, line, width, style);
+        }
     }
     draw_scrolled_panel(f, app, a, "changes", rows);
     if app.changes.is_empty() && app.audit.is_none() && app.diff_text.is_empty() {
@@ -926,40 +961,129 @@ fn draw_usage(f: &mut Frame, app: &App, a: Rect) {
     }
 }
 
-fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
-    let ok = Style::default().fg(app.theme().success);
-    let warn = Style::default().fg(app.theme().warning);
-    let on = Style::default().fg(app.theme().mission);
-    const LABEL_W: usize = 16;
-    fn strip_scheme(u: &str) -> &str {
-        u.trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
+fn draw_settings(f: &mut Frame, app: &App, area: Rect) {
+    if area.width < 3 || area.height < 3 {
+        return;
     }
-
     let rows = app.settings_rows();
-    // a selection parked on a header renders as the next real row —
-    // settings_move normalizes it on the next keypress
-    let sel = (app.settings_sel..rows.len())
-        .find(|&i| !rows[i].is_header())
-        .unwrap_or(app.settings_sel);
-
-    // keep the selection visible: rows above `offset` scroll out of view
-    let visible = (a.height as usize).saturating_sub(2).max(1);
-    let offset = if sel >= visible { sel + 1 - visible } else { 0 };
-
-    let mut items: Vec<ListItem> = vec![];
-    for (i, row) in rows.iter().enumerate().skip(offset) {
-        if items.len() >= visible {
-            break;
+    let sel = app.settings_selection(&rows);
+    let page = rows[sel].page();
+    let th = app.theme();
+    let strong = acc(app).add_modifier(Modifier::BOLD);
+    let ok = Style::default().fg(th.success);
+    let warn = Style::default().fg(th.warning);
+    let on = Style::default().fg(th.mission);
+    let wide = area.width >= 74 && area.height >= 9;
+    let nav = if wide { 26 } else { 0 };
+    if wide {
+        let left = Rect::new(area.x, area.y, nav - 1, area.height);
+        let stride = if left.height >= 18 {
+            3
+        } else if left.height >= 13 {
+            2
+        } else {
+            1
+        };
+        f.render_widget(panel(app).title(" Settings "), left);
+        for (index, item) in SettingsPage::ALL.iter().enumerate() {
+            let current = *item == page;
+            let pos = Rect::new(
+                left.x + 1,
+                left.y + 2 + index as u16 * stride,
+                left.width - 2,
+                1,
+            );
+            let marker = if current { "›" } else { " " };
+            let style = if current {
+                th.selected()
+            } else {
+                th.panel().add_modifier(Modifier::BOLD)
+            };
+            f.render_widget(
+                Paragraph::new(format!(" {marker} {}", item.title())).style(style),
+                pos,
+            );
+            if stride == 3 {
+                f.render_widget(
+                    Paragraph::new(format!("   {}", item.summary())).style(dim(app)),
+                    Rect {
+                        y: pos.y + 1,
+                        ..pos
+                    },
+                );
+            }
+            app.hits.borrow_mut().push(HitZone {
+                x: pos.x,
+                y: pos.y,
+                w: pos.width,
+                h: if stride == 3 { 2 } else { 1 },
+                hit: Hit::Section(*item),
+            });
         }
-        // section headers: accent name + rule, never selectable/clickable
-        if let SettingsRow::Header(name) = row {
-            let rule = (a.width as usize).saturating_sub(name.len() + 6);
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled(format!(" {name} "), acc(app).add_modifier(Modifier::BOLD)),
-                Span::styled("─".repeat(rule), dim(app)),
-            ])));
+    }
+    let a = Rect::new(area.x + nav, area.y, area.width - nav, area.height);
+    let title = if wide {
+        format!(" {} ", page.title())
+    } else {
+        format!(
+            " ‹ {} ›  {}/{} ",
+            page.title(),
+            page as usize + 1,
+            SettingsPage::ALL.len()
+        )
+    };
+    let block = panel(app).title(Span::styled(title, strong));
+    let inner = block.inner(a);
+    let start = rows.iter().position(|r| r.page() == page).unwrap_or(sel);
+    let end = start
+        + rows[start..]
+            .iter()
+            .take_while(|r| r.page() == page)
+            .count();
+    let hint_height = if inner.height >= 11 {
+        4
+    } else if inner.height >= 6 {
+        2
+    } else {
+        0
+    };
+    let top = u16::from(inner.height >= 11);
+    let available = inner.height.saturating_sub(hint_height + top);
+    let roomy = (end - start) * 2 <= available as usize + 1;
+    let stride = if roomy { 2 } else { 1 };
+    let visible = (available as usize).div_ceil(stride).max(1);
+    let offset = start.max((sel + 1).saturating_sub(visible));
+    let block = if start < offset || end > offset + visible {
+        block.title_bottom(
+            Line::from(format!(
+                " {}–{} / {} ",
+                offset - start + 1,
+                (offset + visible).min(end) - start,
+                end - start
+            ))
+            .right_aligned(),
+        )
+    } else {
+        block
+    };
+    f.render_widget(block, a);
+    let label_width = (inner.width as usize / 3).clamp(7, 18);
+    for (i, row) in rows[..end].iter().enumerate().skip(offset).take(visible) {
+        let pos = Rect::new(
+            inner.x,
+            inner.y + top + ((i - offset) * stride) as u16,
+            inner.width,
+            1,
+        );
+        if let SettingsRow::Header(_, name) = row {
+            let rule = (inner.width as usize).saturating_sub(name.len() + 6);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("  {name}  "), strong),
+                    Span::styled("─".repeat(rule), Style::default().fg(th.border)),
+                ])),
+                pos,
+            );
             continue;
         }
 
@@ -987,6 +1111,7 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                             "{} · {}",
                             match p.kind.as_deref() {
                                 Some("codex-oauth") => "ChatGPT OAuth",
+                                Some("chatgpt") => "ChatGPT",
                                 _ => "Copilot sign-in",
                             },
                             p.model.as_deref().unwrap_or("—")
@@ -995,6 +1120,7 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                     ));
                     let provider = match p.kind.as_deref() {
                         Some("codex-oauth") => "codex",
+                        Some("chatgpt") => "chatgpt",
                         _ => "copilot",
                     };
                     let session = app.signed_in.contains(provider);
@@ -1016,18 +1142,28 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                     spans.push(Span::styled(
                         format!(
                             "{} · {}",
-                            p.base_url.as_deref().map(strip_scheme).unwrap_or("?"),
+                            p.kind.as_deref().unwrap_or("OpenAI compatible"),
                             p.model.as_deref().unwrap_or("—")
                         ),
                         Style::default(),
                     ));
                     spans.push(Span::styled(
-                        if has_key {
+                        if p.kind.as_deref() == Some("ollama") {
+                            "   local"
+                        } else if has_key {
                             "   key ✓"
-                        } else {
+                        } else if p.key_env.is_some() {
                             "   key MISSING"
+                        } else {
+                            "   no API key"
                         },
-                        if has_key { ok } else { warn },
+                        if has_key || p.kind.as_deref() == Some("ollama") {
+                            ok
+                        } else if p.key_env.is_some() {
+                            warn
+                        } else {
+                            dim(app)
+                        },
                     ));
                 }
             }
@@ -1042,8 +1178,17 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                 };
                 match resolved {
                     Some(p) => {
+                        let missing = !app.profiles.contains_key(&p);
                         spans.push(Span::styled(p, Style::default()));
-                        if explicit.is_none() {
+                        if let Some(model) = app.model_for_role(*r).filter(|_| !missing) {
+                            spans.push(Span::styled(
+                                format!(" · {}", super::transcript::clean(model)),
+                                Style::default(),
+                            ));
+                        }
+                        if missing {
+                            spans.push(Span::styled("  (missing · choose a provider)", warn));
+                        } else if explicit.is_none() {
                             spans.push(Span::styled(
                                 if *r == Role::Auditor {
                                     "  (via orchestrator)"
@@ -1061,26 +1206,64 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                 label = "run mode".into();
                 let mission = app.mode == crate::tui::app::Mode::Mission;
                 spans.push(Span::styled(
-                    if mission { "mission" } else { "solo" },
+                    if mission { "Mission" } else { "Solo" },
                     if mission { on } else { Style::default() },
                 ));
-                spans.push(Span::styled("   Enter toggles".to_string(), dim(app)));
+            }
+            SettingsRow::Persistence => {
+                label = "mission budget".into();
+                spans.push(Span::raw(
+                    app.ui
+                        .persistent_minutes
+                        .map(|m| {
+                            format!(
+                                "Persistent · {}",
+                                super::chrome::duration(m.saturating_mul(60))
+                            )
+                        })
+                        .unwrap_or_else(|| "Standard".into()),
+                ));
             }
             SettingsRow::Workers => {
-                label = "worker slots".into();
-                spans.push(Span::raw(app.ui.worker_count.unwrap_or(1).to_string()));
+                label = "parallel workers".into();
+                spans.push(Span::raw(
+                    app.ui
+                        .worker_count
+                        .unwrap_or(1)
+                        .clamp(1, crate::mission::MAX_WORKERS)
+                        .to_string(),
+                ));
             }
             SettingsRow::Auto => {
-                label = "auto-approve".into();
+                label = "Solo commands".into();
                 let yolo = app.auto.load(std::sync::atomic::Ordering::Relaxed);
                 spans.push(Span::styled(
-                    if yolo { "on" } else { "off" },
-                    if yolo { on } else { Style::default() },
+                    if yolo {
+                        "Allow all"
+                    } else {
+                        "Ask before changes"
+                    },
+                    if yolo { warn } else { Style::default() },
+                ));
+            }
+            SettingsRow::RequestLimit => {
+                label = "request limit".into();
+                spans.push(Span::raw(
+                    app.ui
+                        .mission_requests
+                        .unwrap_or(crate::mission::persistence::DEFAULT_REQUESTS)
+                        .to_string(),
+                ));
+            }
+            SettingsRow::EditCheck(index) => {
+                label = format!("check {}", index + 1);
+                spans.push(Span::raw(
+                    super::transcript::clean(&app.ui.acceptance[*index]).replace('\n', "↵"),
                 ));
             }
             SettingsRow::Acceptance => {
-                label = "acceptance cmds".into();
-                spans.push(Span::raw(app.ui.acceptance.len().to_string()));
+                label = "add a check".into();
+                spans.push(Span::styled("Required for all Missions", dim(app)));
             }
             SettingsRow::Export => {
                 label = "export run".into();
@@ -1100,7 +1283,7 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                 spans.push(Span::raw(app.anim.motion.name()));
             }
             SettingsRow::Reasoning => {
-                label = "reasoning".into();
+                label = "show reasoning".into();
                 spans.push(Span::raw(app.reasoning.name()));
             }
             SettingsRow::Mouse => {
@@ -1114,8 +1297,12 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                     },
                 ));
             }
+            SettingsRow::Mcp => {
+                label = "MCP servers".into();
+                spans.push(Span::styled("View tools and permissions", dim(app)));
+            }
             SettingsRow::WebAccess => {
-                label = "access".into();
+                label = "web access".into();
                 spans.push(Span::styled(
                     app.web_access.name(),
                     match app.web_access {
@@ -1126,7 +1313,7 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
                 ));
             }
             SettingsRow::WebKey => {
-                label = "exa api key".into();
+                label = "Exa API key".into();
                 if app.web_key.is_some() {
                     spans.push(Span::styled("set".to_string(), ok));
                 } else if let Some(e) = &app.web_key_env {
@@ -1141,104 +1328,65 @@ fn draw_settings(f: &mut Frame, app: &App, a: Rect) {
             }
             SettingsRow::Workspace => {
                 label = "directory".into();
-                spans.push(Span::raw(app.workspace.display().to_string()));
+                let folder = app
+                    .ui
+                    .workspace
+                    .clone()
+                    .unwrap_or_else(|| app.workspace.display().to_string());
+                spans.push(Span::raw(ellipsize(
+                    &folder,
+                    (inner.width as usize).saturating_sub(label_width + 4),
+                )));
             }
-            SettingsRow::Header(_) => unreachable!(),
+            SettingsRow::Header(..) => unreachable!(),
         }
 
+        let label = ellipsize(
+            &super::transcript::clean(&label).replace('\n', " "),
+            label_width,
+        );
+        let pad = label_width.saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
+        let marker = if i == sel { "›" } else { " " };
         let mut line = vec![Span::styled(
-            format!("  {label:<LABEL_W$} "),
-            Style::default(),
+            format!(" {marker} {label}{} ", " ".repeat(pad)),
+            if i == sel { Style::default() } else { dim(app) },
         )];
         line.extend(spans);
-        items.push(ListItem::new(Line::from(line)).style(if i == sel {
-            app.theme().selected()
-        } else {
-            Style::default()
-        }));
-        // click zone per visible row — y accounts for the scroll offset
-        let row_y = (i - offset) as u16;
-        if row_y + 1 < a.height {
-            app.hits.borrow_mut().push(HitZone {
-                x: a.x + 1,
-                y: a.y + 1 + row_y,
-                w: a.width.saturating_sub(2),
-                h: 1,
-                hit: Hit::Setting(i),
-            });
-        }
+        let style = if i == sel { th.selected() } else { th.panel() };
+        f.render_widget(Paragraph::new(Line::from(line)).style(style), pos);
+        app.hits.borrow_mut().push(HitZone {
+            x: pos.x,
+            y: pos.y,
+            w: pos.width,
+            h: 1,
+            hit: Hit::Setting(i),
+        });
     }
-
-    // selected row explains itself in the bottom border
-    let hint = rows.get(sel).map(|r| r.hint()).unwrap_or("");
-    f.render_widget(
-        List::new(items).block(
-            panel(app).title(" settings ").title_bottom(
-                Line::from(Span::styled(format!(" {hint} "), dim(app))).right_aligned(),
-            ),
-        ),
-        a,
-    );
-}
-
-fn draw_sidebar(f: &mut Frame, app: &App, a: Rect) {
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(a);
-
-    let mut agents: Vec<ListItem> = vec![];
-    let mut push = |label: &str, prof: Option<String>| {
-        agents.push(ListItem::new(Line::from(vec![
-            Span::styled(format!("{label:<14}"), Style::default()),
-            Span::styled(prof.unwrap_or("—".into()), dim(app)),
-        ])));
-    };
-    match app.mode {
-        Mode::Solo => push("solo", app.role_profile(Role::Solo)),
-        Mode::Mission => {
-            push("orchestrator", app.role_profile(Role::Orchestrator));
-            for i in 0..app.ui.worker_count.unwrap_or(1).min(2) {
-                push(&format!("worker {}", i + 1), app.role_profile(Role::Worker));
-            }
-            push("auditor", app.role_profile(Role::Auditor));
+    if hint_height > 0 {
+        let width = inner.width.saturating_sub(4);
+        let y = inner.bottom() - hint_height;
+        let hint = Rect::new(inner.x + 2, y, width, hint_height);
+        let mut lines = vec![];
+        if hint_height >= 4 {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(width as usize),
+                Style::default().fg(th.border),
+            )));
+            lines.push(Line::from(Span::styled(
+                if matches!(rows[sel], SettingsRow::Auto) {
+                    "This session"
+                } else {
+                    page.summary()
+                },
+                strong,
+            )));
         }
+        lines.push(Line::from(Span::styled(rows[sel].hint(), th.panel())));
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            hint,
+        );
     }
-    f.render_widget(List::new(agents).block(panel(app).title("agents")), v[0]);
-
-    let run_id = app
-        .run_dir
-        .as_ref()
-        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "—".into());
-    let run_lines = vec![
-        Line::from(format!("stage:   {}", app.stage)),
-        Line::from(format!(
-            "elapsed: {}",
-            if app.running {
-                format!(
-                    "{}s",
-                    app.started.map(|s| s.elapsed().as_secs()).unwrap_or(0)
-                )
-            } else {
-                "—".into()
-            }
-        )),
-        Line::from(format!(
-            "outcome: {}",
-            if app.outcome.is_empty() {
-                "—"
-            } else {
-                &app.outcome
-            }
-        )),
-        Line::from(Span::styled(format!("run: {run_id}"), dim(app))),
-        Line::from(Span::styled("export: /export or sui export", dim(app))),
-    ];
-    f.render_widget(
-        Paragraph::new(run_lines).block(panel(app).title("run")),
-        v[1],
-    );
 }
 
 // ── modals ────────────────────────────────────────────────────────────
@@ -1313,6 +1461,199 @@ fn field_window(buf: &Buf, width: usize, masked: bool) -> (String, u16) {
         .map(|(g, _, _)| *g)
         .collect();
     (shown, caret.saturating_sub(start).min(width - 1) as u16)
+}
+
+fn draw_provider(f: &mut Frame, app: &App, pf: &ProvForm, area: Rect) {
+    let fields = pf.fields();
+    // All three actions share a row. Record actual positions, including
+    // spacing and scroll, so mouse and keyboard navigate the same fields.
+    let values = fields.len() - 3;
+    let spacious = usize::from(area.height) >= values * 2 + 10;
+    let height = if spacious {
+        values * 2 + 10
+    } else {
+        values + 7
+    };
+    let r = centered(78, height as u16, area);
+    let title = if pf.transport() == crate::config::Transport::OpenaiResponses {
+        "OpenAI Responses"
+    } else {
+        pf.ptype.name()
+    };
+    let block = panel(app)
+        .title(Span::styled(
+            format!(" {title} "),
+            acc(app).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(if r.width >= 52 {
+            " ↑↓ / Tab move · Enter select · Esc back "
+        } else {
+            " ↑↓ move · Enter · Esc "
+        });
+    let inner = block.inner(r);
+    f.render_widget(Clear, r);
+    let mut hits = app.hits.borrow_mut();
+    hits.push(HitZone {
+        x: r.x,
+        y: r.y,
+        w: r.width,
+        h: r.height,
+        hit: Hit::ModalBody,
+    });
+    let width = inner.width as usize;
+    let label = 21.min(width.saturating_div(2));
+    let value_width = width.saturating_sub(label + 1);
+    let mut lines = Vec::new();
+    let mut zones = Vec::new();
+    let mut caret = None;
+    if spacious {
+        lines.push(Line::raw(""));
+    }
+    for (i, field) in fields.iter().copied().take(values).enumerate() {
+        let active = pf.focus == i;
+        let editable = match field {
+            Field::Name => Some(&pf.name),
+            Field::BaseUrl => Some(&pf.base_url),
+            Field::Model => Some(&pf.model),
+            Field::KeyEnv => Some(&pf.key_env),
+            Field::ApiKey => Some(&pf.key),
+            _ => None,
+        };
+        let text = if let Some(buf) = editable {
+            if active {
+                let (value, col) = field_window(buf, value_width, field == Field::ApiKey);
+                caret = Some((col, lines.len()));
+                value
+            } else if field == Field::ApiKey && !buf.text().is_empty() {
+                "•".repeat(buf.text().chars().count().min(value_width))
+            } else if buf.text().is_empty() {
+                match field {
+                    Field::BaseUrl => "https://…/v1",
+                    Field::ApiKey if pf.editing.is_some() => "Leave blank to keep your key",
+                    Field::ApiKey => "Paste key here",
+                    Field::Model => "Choose or type a model",
+                    Field::KeyEnv => "MY_API_KEY",
+                    _ => "Required",
+                }
+                .into()
+            } else {
+                super::transcript::clean(&buf.text()).replace('\n', "↵")
+            }
+        } else {
+            match field {
+                Field::Auth => format!("‹ {} ›", pf.auth.name()),
+                Field::CredSrc => "Environment variable".into(),
+                Field::Store => format!("‹ {} ›", pf.store.name()),
+                Field::SignIn => "Sign in with browser  ↗".into(),
+                _ => String::new(),
+            }
+        };
+        let heading = ellipsize(
+            &format!(" {} {}", if active { "›" } else { " " }, field.label()),
+            label.saturating_sub(1),
+        );
+        let mut line = Line::from(vec![
+            Span::styled(
+                format!("{heading:<label$}"),
+                if active { acc(app) } else { dim(app) },
+            ),
+            Span::styled(
+                ellipsize(&text, value_width),
+                if active {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else if editable.is_some_and(|b| b.text().is_empty()) {
+                    dim(app)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]);
+        if active {
+            line = line.style(app.theme().panel().bg(app.theme().selection));
+        }
+        zones.push((field, 0, lines.len(), width));
+        lines.push(line);
+        if spacious {
+            lines.push(Line::raw(""));
+        }
+    }
+    let endpoint = super::transcript::clean(&pf.endpoint).replace('\n', " ");
+    lines.push(Line::styled(
+        ellipsize(&format!("   → {endpoint}"), width),
+        dim(app),
+    ));
+    if spacious {
+        lines.push(Line::raw(""));
+    }
+    let mut buttons = Vec::new();
+    let mut start = 0;
+    for (index, field) in fields.iter().copied().enumerate().skip(values) {
+        let text = match field {
+            Field::Test if width >= 54 => "  [ Test connection ]  ",
+            Field::Test => " [ Test conn. ] ",
+            Field::Save => " [ Save ] ",
+            _ => " [ Cancel ] ",
+        };
+        buttons.push(Span::styled(
+            text,
+            if pf.focus == index {
+                app.theme().selected()
+            } else if field == Field::Save {
+                acc(app).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ));
+        zones.push((field, start, lines.len(), text.len()));
+        start += text.len();
+    }
+    lines.push(Line::from(buttons));
+    if spacious {
+        lines.push(Line::raw(""));
+    }
+    if !pf.status.is_empty() {
+        let msg = super::transcript::clean(&pf.status).replace('\n', " ");
+        lines.push(Line::styled(
+            ellipsize(&format!("  {msg}"), width),
+            Style::default().fg(app.theme().warning),
+        ));
+    }
+    let hint = if pf.cur_field() == Field::ApiKey && pf.editing.is_some() {
+        "Leave blank to keep the saved key for this connection."
+    } else {
+        pf.cur_field().hint()
+    };
+    lines.push(Line::styled(
+        ellipsize(&format!("  {hint}"), width),
+        dim(app),
+    ));
+    let focus = zones.get(pf.focus).map_or(0, |z| z.2);
+    let offset = lines.len().saturating_sub(inner.height as usize).min(focus);
+    for (field, start, y, len) in zones {
+        if (offset..offset + inner.height as usize).contains(&y) && start < width {
+            hits.push(HitZone {
+                x: inner.x + start as u16,
+                y: inner.y + (y - offset) as u16,
+                w: len.min(width - start) as u16,
+                h: 1,
+                hit: Hit::ProviderField(field),
+            });
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .scroll((offset as u16, 0))
+            .block(block),
+        r,
+    );
+    if let Some((col, row)) = caret {
+        if value_width > 0 && (offset..offset + inner.height as usize).contains(&row) {
+            f.set_cursor_position((
+                inner.x + label as u16 + col,
+                inner.y + (row - offset) as u16,
+            ));
+        }
+    }
 }
 
 fn draw_modal(f: &mut Frame, app: &App, m: &Modal, area: Rect) {
@@ -1534,7 +1875,10 @@ Shift+drag uses native terminal selection
 Settings → mouse turns capture on/off
 
 Commands
-/mission /run <objective> /solo /export /help
+Type / to search · Tab fills · Esc hides
+/mission /run <objective> /missions /solo
+/resume /mcp /export /settings /help
+/tasks /changes /usage
 Settings → theme: slime, dark or terminal
 Click the slime · Settings → motion
 
@@ -1562,143 +1906,7 @@ never enables web access.";
                 r,
             );
         }
-        Modal::Provider(pf) => {
-            let r = centered(74, 18, area);
-            f.render_widget(Clear, r);
-            app.hits.borrow_mut().push(HitZone {
-                x: r.x,
-                y: r.y,
-                w: r.width,
-                h: r.height,
-                hit: Hit::ModalBody,
-            });
-            let fields = pf.fields();
-            let mut lines = vec![];
-            let mut btn_row: Option<Line> = None;
-            let inner = panel(app).inner(r);
-            let label_width = 17.min(inner.width.saturating_sub(1) as usize);
-            let value_width = (inner.width as usize).saturating_sub(label_width);
-            let mut caret = None;
-            for (i, fld) in fields.iter().enumerate() {
-                let sel = pf.focus == i;
-                match fld {
-                    Field::Test | Field::Save | Field::Cancel => {
-                        if btn_row.is_none() {
-                            // gather the trailing buttons into one row
-                            let mut row = vec![];
-                            for (j, b) in fields[i..].iter().enumerate() {
-                                let label = match b {
-                                    Field::Test => "Test conn.",
-                                    Field::Save => "Save",
-                                    _ => "Cancel",
-                                };
-                                row.push(Span::styled(
-                                    format!(" [ {} ] ", label),
-                                    if pf.focus == i + j {
-                                        app.theme().selected()
-                                    } else {
-                                        Style::default()
-                                    },
-                                ));
-                            }
-                            btn_row = Some(Line::from(row));
-                        }
-                    }
-                    _ => {
-                        let editable = match fld {
-                            Field::Name => Some(&pf.name),
-                            Field::BaseUrl => Some(&pf.base_url),
-                            Field::Model => Some(&pf.model),
-                            Field::KeyEnv => Some(&pf.key_env),
-                            Field::ApiKey => Some(&pf.key),
-                            _ => None,
-                        };
-                        let val = if let Some(buf) = editable {
-                            if sel {
-                                let (text, col) =
-                                    field_window(buf, value_width, *fld == Field::ApiKey);
-                                caret = Some((col, i));
-                                text
-                            } else if *fld == Field::ApiKey {
-                                "•".repeat(buf.text().chars().count().min(value_width))
-                            } else {
-                                ellipsize(
-                                    &super::transcript::clean(&buf.text()).replace('\n', "↵"),
-                                    value_width,
-                                )
-                            }
-                        } else {
-                            match fld {
-                                Field::Auth => format!("◀ {} ▶", pf.auth.name()),
-                                Field::CredSrc => "Environment variable".to_string(),
-                                Field::Store => format!("◀ {} ▶", pf.store.name()),
-                                Field::SignIn => "Enter to sign in".to_string(),
-                                _ => String::new(),
-                            }
-                        };
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                format!("{:<label_width$}", ellipsize(fld.label(), label_width)),
-                                if sel { acc(app) } else { dim(app) },
-                            ),
-                            Span::styled(
-                                val,
-                                if sel {
-                                    Style::default().add_modifier(Modifier::UNDERLINED)
-                                } else {
-                                    Style::default()
-                                },
-                            ),
-                        ]));
-                    }
-                }
-            }
-            lines.push(Line::from(Span::styled(
-                if pf.transport().is_account() {
-                    format!("→ {}", pf.endpoint)
-                } else {
-                    format!("→ POST {}", pf.endpoint)
-                },
-                dim(app),
-            )));
-            lines.push(Line::from(""));
-            if let Some(row) = btn_row {
-                lines.push(row);
-            }
-            if !pf.status.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    pf.status.clone(),
-                    Style::default().fg(app.theme().warning),
-                )));
-            }
-            lines.push(Line::from(Span::styled(
-                "test sends one small live request — Store chooses where the key lives",
-                dim(app),
-            )));
-            let value_rows = fields
-                .iter()
-                .filter(|f| !matches!(f, Field::Test | Field::Save | Field::Cancel))
-                .count();
-            // The three buttons share one rendered row after endpoint + spacer.
-            let focus_row = if pf.focus >= value_rows {
-                value_rows + 2
-            } else {
-                pf.focus
-            };
-            let offset = focus_row.saturating_sub(r.height.saturating_sub(3) as usize);
-            f.render_widget(
-                Paragraph::new(lines)
-                    .scroll((offset as u16, 0))
-                    .block(panel(app).title(pf.ptype.name())),
-                r,
-            );
-            if let Some((col, row)) = caret {
-                let y = row.saturating_sub(offset) as u16;
-                if value_width > 0 && y < inner.height {
-                    f.set_cursor_position((inner.x + label_width as u16 + col, inner.y + y));
-                }
-            }
-        }
+        Modal::Provider(pf) => draw_provider(f, app, pf, area),
         Modal::Login(dialog) => {
             let r = centered(92, 18, area);
             f.render_widget(Clear, r);
@@ -1729,7 +1937,19 @@ never enables web access.";
             );
         }
         Modal::Picker(p) => {
-            let r = centered(70, 16, area);
+            let setup = p.target == PickTarget::NewProvider;
+            let roomy = setup && area.height >= 17 && area.width >= 55;
+            let r = centered(
+                if setup { 66 } else { 86 },
+                if roomy {
+                    14
+                } else if setup {
+                    10
+                } else {
+                    16
+                },
+                area,
+            );
             f.render_widget(Clear, r);
             app.hits.borrow_mut().push(HitZone {
                 x: r.x,
@@ -1738,25 +1958,174 @@ never enables web access.";
                 h: r.height,
                 hit: Hit::ModalBody,
             });
-            let mut items: Vec<ListItem> =
-                vec![ListItem::new(format!("filter: {}", p.filter.text()))];
+            let inner = panel(app).inner(r);
+            let width = inner.width as usize;
+            let prompt = if setup { " Search  " } else { " Filter  " };
+            let (value, caret) = field_window(&p.filter, width.saturating_sub(prompt.len()), false);
+            let mut lines = vec![];
+            if roomy {
+                lines.push(Line::from(Span::styled(
+                    " Choose a provider to start coding",
+                    app.theme().panel().add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::default());
+            }
+            let search_y = inner.y + lines.len() as u16;
+            lines.push(Line::from(vec![
+                Span::styled(prompt, acc(app)),
+                Span::raw(value),
+            ]));
+            if roomy {
+                lines.push(Line::default());
+            }
             if p.loading {
-                items.push(ListItem::new(Span::styled("loading…", dim(app))));
+                lines.push(Line::from(Span::styled(" Loading…", dim(app))));
             }
             let list = p.filtered();
-            let visible = r.height.saturating_sub(3 + u16::from(p.loading)) as usize;
+            let visible = (inner.height as usize).saturating_sub(lines.len());
             let offset = p.sel.saturating_sub(visible.saturating_sub(1));
-            for (i, it) in list.iter().enumerate().skip(offset).take(visible) {
-                items.push(ListItem::new(Line::from(Span::styled(
-                    it.label.clone(),
-                    if i == p.sel {
-                        app.theme().selected()
+            if list.is_empty() && !p.loading {
+                lines.push(Line::from(Span::styled(
+                    if matches!(
+                        p.target,
+                        PickTarget::ModelForRole(..) | PickTarget::ProvModel
+                    ) {
+                        " Enter a model ID manually"
                     } else {
-                        Style::default()
+                        " No matching entries"
                     },
-                ))));
+                    dim(app),
+                )));
             }
-            f.render_widget(List::new(items).block(panel(app).title(p.title.clone())), r);
+            for (i, it) in list.iter().enumerate().skip(offset).take(visible) {
+                let selected = i == p.sel;
+                let mut line = if setup && width >= 53 {
+                    let hint = match ProvType::ALL.iter().find(|t| t.name() == it.value) {
+                        Some(ProvType::Codex | ProvType::Copilot) => "Sign in with your account",
+                        Some(ProvType::Ollama) => "Use an installed model",
+                        Some(ProvType::Custom) => "Enter your endpoint",
+                        _ => "Use an API key",
+                    };
+                    Line::from(vec![
+                        Span::raw(format!(
+                            " {} {:<26}",
+                            if selected { "›" } else { " " },
+                            it.label
+                        )),
+                        Span::styled(
+                            ellipsize(hint, width.saturating_sub(29)),
+                            if selected {
+                                Style::default().fg(app.theme().glow)
+                            } else {
+                                dim(app)
+                            },
+                        ),
+                    ])
+                } else {
+                    Line::from(format!(
+                        " {} {}",
+                        if selected { "›" } else { " " },
+                        ellipsize(
+                            &super::transcript::clean(&it.label).replace('\n', " "),
+                            width.saturating_sub(3)
+                        )
+                    ))
+                };
+                let hit = match p.target {
+                    PickTarget::NewProvider => ProvType::ALL
+                        .iter()
+                        .find(|t| t.name() == it.value)
+                        .copied()
+                        .map(Hit::Provider),
+                    PickTarget::Role(_) | PickTarget::ModelForRole(..) | PickTarget::ProvModel => {
+                        Some(Hit::PickerItem(i))
+                    }
+                    _ => None,
+                };
+                if let Some(hit) = hit {
+                    app.hits.borrow_mut().push(HitZone {
+                        x: inner.x,
+                        y: inner.y + lines.len() as u16,
+                        w: inner.width,
+                        h: 1,
+                        hit,
+                    });
+                }
+                if selected {
+                    line = line.style(
+                        app.theme()
+                            .panel()
+                            .bg(app.theme().selection)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+                lines.push(line);
+            }
+            let title = if setup {
+                if app.profiles.is_empty() {
+                    " Welcome to Sui ".to_string()
+                } else {
+                    " Add a provider ".to_string()
+                }
+            } else {
+                format!(" {} ", ellipsize(&p.title, width.saturating_sub(2)))
+            };
+            let block = panel(app)
+                .title(Span::styled(title, acc(app).add_modifier(Modifier::BOLD)))
+                .title_bottom(if r.width >= 42 {
+                    " ↑↓ select · Enter open · Esc back "
+                } else {
+                    " Enter · Esc "
+                });
+            f.render_widget(Paragraph::new(lines).block(block), r);
+            let x = inner
+                .x
+                .saturating_add(prompt.len() as u16)
+                .saturating_add(caret);
+            if x < inner.right() && search_y < inner.bottom() {
+                f.set_cursor_position((x, search_y));
+            }
+        }
+        Modal::ConfirmMission { id } => {
+            let r = centered(74, 11, area);
+            f.render_widget(Clear, r);
+            let minutes = app.ui.persistent_minutes.unwrap_or(60);
+            let cap = app
+                .ui
+                .mission_requests
+                .unwrap_or(crate::mission::persistence::DEFAULT_REQUESTS);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled("[y] resume · [n/Esc] cancel", acc(app))),
+                    Line::from(format!("New budget · {minutes} minutes · {cap} attempts")),
+                    Line::from("Current roles will recheck committed work and run the saved"),
+                    Line::from("commands. The original objective and checks stay fixed."),
+                    Line::from("Your draft stays here. Change limits in Settings."),
+                    Line::from(id.clone()),
+                ])
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(panel(app).title("Resume Mission?")),
+                r,
+            );
+        }
+        Modal::ConfirmLocalAccess => {
+            let area = centered(63, 9, area);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(" Solo can run any command or script, including ones that"),
+                    Line::from(" delete files. This lasts until you turn it off or quit."),
+                    Line::from(" Web, browser and MCP access stay separate."),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        " [y] Allow local commands    [n/Esc] Keep asking",
+                        acc(app),
+                    )),
+                ])
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .block(panel(app).title(" Allow all local commands? ")),
+                area,
+            );
         }
         Modal::ConfirmTest { name } => {
             let r = centered(56, 6, area);

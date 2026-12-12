@@ -16,7 +16,10 @@ impl Evidence {
         let record = match kind {
             "tool" => {
                 let name = data["name"].as_str().unwrap_or("unknown");
-                let name = if super::KNOWN_TOOLS.contains(&name) || name == "submit_result" {
+                let name = if super::KNOWN_TOOLS.contains(&name)
+                    || name == "submit_result"
+                    || crate::mcp::is_tool(name)
+                {
                     name
                 } else {
                     "unknown"
@@ -57,6 +60,12 @@ impl Evidence {
         while self.records.len() > 16 {
             self.records.pop_front();
         }
+    }
+
+    /// The current batch sees typed status and content hashes, never the
+    /// transient provider ID or timings. Use existing hashes for loop detection.
+    pub(super) fn last(&self) -> Option<&Value> {
+        self.records.back()
     }
 
     pub fn snapshot(&self) -> Value {

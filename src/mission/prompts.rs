@@ -103,10 +103,11 @@ one-line summary.",
 
 pub fn repair_task(c: &TaskContract, capsule: &str) -> String {
     format!(
-        "REPAIR ROUND for task {}. Your previous candidate failed:\n{}\n\
-Fix it inside the same worktree. Owned paths unchanged: {}. \
+        "REPAIR ROUND for task {}. Objective: {}. Your previous candidate failed:\n{}\n\
+Inspect current files and address the cause inside this worktree. Change approach if stuck. Never weaken checks. Owned paths unchanged: {}. \
 Acceptance must pass: {}",
         c.id,
+        c.objective,
         capsule,
         c.owned_paths.join(", "),
         c.acceptance.join("; "),
@@ -117,7 +118,7 @@ pub fn audit_task(plan: &MissionPlan, diff: &str, gate_results: &str, risks: &st
     format!(
         "ROLE: auditor. Review the integrated candidate objectively.\n\
 PAYLOAD SHAPE: {{\"verdict\": \"PASS\"|\"FAIL\", \"findings\": [{{\"severity\": \"blocker\"|\"minor\", \"detail\": \"...\"}}], \"required_fixes\": [\"...\"]}}\n\
-FAIL only on real correctness/criteria failures.\n\
+PASS requires no blockers and empty required_fixes. FAIL only on material criteria failures and give concrete required_fixes. Inspect without changing the candidate.\n\
 MISSION OBJECTIVE: {}\nTASK CONTRACTS:\n{}\n\
 GATE RESULTS:\n{}\nKNOWN RISKS / REPAIR HISTORY:\n{}\n\
 INTEGRATED DIFF:\n{}",
@@ -141,6 +142,6 @@ Original contract:\n{contract_json}\n\
 Failure capsule:\n{capsule}\n\
 Escalations remaining after this decision: {budget_left}.\n\
 Submit payload: {{\"decision\": \"retry\"|\"abort\", \"revised_task\": <full contract object or null>, \"reason\": \"<short>\"}}. \
-retry = re-dispatch task with the revised contract. abort = fail the mission."
+Keep the task ID, checks, ownership and dependencies. Revise the approach. retry = re-dispatch task. abort = fail the mission."
     )
 }

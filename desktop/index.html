@@ -12,13 +12,17 @@
   <script src="markdown.js" defer></script>
   <script src="pet.js" defer></script>
   <script src="ui.js" defer></script>
+  <script src="settings.js" defer></script>
   <script src="review.js" defer></script>
+  <script src="mission.js" defer></script>
   <script src="recovery.js" defer></script>
   <script src="chats.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
   <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+    <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 8v8m12-7c0 5-3 6-9 6H6"/></symbol>
     <symbol id="i-panel-left" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
     <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -63,7 +67,7 @@
       </div>
       <div class="tb-group tb-end">
         <button id="toggle-preview" class="icon-btn" type="button" aria-label="Toggle preview" aria-controls="preview" aria-pressed="false" data-tip="Toggle preview" data-key="J"><svg class="i"><use href="#i-panel-right"/></svg></button>
-        <button id="open-appearance" class="icon-btn" type="button" aria-label="Appearance and companion" data-tip="Appearance &amp; companion" data-key=","><svg class="i"><use href="#i-slime"/></svg></button>
+        <button id="open-appearance" class="icon-btn" type="button" aria-label="Settings" aria-haspopup="dialog" data-tip="Settings" data-key=","><svg class="i"><use href="#i-tune"/></svg></button>
       </div>
     </header>
 
@@ -87,14 +91,15 @@
             </section>
             <section class="sb-section">
               <header class="sb-head"><h2>Recent chats</h2><button id="refresh-sessions" class="icon-btn sm" type="button" aria-label="Refresh chats" data-tip="Refresh chats"><svg class="i"><use href="#i-refresh"/></svg></button></header>
-              <label class="chat-search"><span class="sr-only">Find recent chats</span><input id="chat-filter" type="search" placeholder="Find recent chats…" autocomplete="off"></label>
+              <label class="project-search chat-search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">Find recent chats</span><input id="chat-filter" type="search" placeholder="Find recent chats…" autocomplete="off"></label>
               <p id="chat-list-status" class="field-help" role="status"></p>
               <div id="session-list" class="sb-list sessions"></div>
             </section>
           </nav>
           <footer class="sb-foot">
             <button id="update-button" class="sb-foot-btn hidden" type="button"><svg class="i"><use href="#i-download"/></svg><span>Check for updates</span></button>
-            <button id="sb-appearance" class="sb-foot-btn" type="button"><svg class="i"><use href="#i-slime"/></svg><span>Appearance &amp; companion</span></button>
+            <button id="mcp-button" class="sb-foot-btn hidden" type="button" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg><span>MCP servers</span><span id="mcp-count"></span></button>
+            <button id="sb-appearance" class="sb-foot-btn" type="button" aria-haspopup="dialog"><svg class="i"><use href="#i-tune"/></svg><span>Settings</span><kbd class="kbd" data-kbd=","></kbd></button>
             <p class="sb-note"><svg class="i"><use href="#i-shield"/></svg><span>Runs stay on the project host</span></p>
           </footer>
         </div>
@@ -142,18 +147,16 @@
             <div id="composer" class="composer">
               <div id="composer-context" class="composer-context hidden">
                 <button type="button" id="choose-model" class="model-pill" aria-label="Change model" aria-haspopup="dialog" title="Change model"><svg class="i" aria-hidden="true"><use href="#i-sparkle"/></svg><span id="composer-model"></span><span aria-hidden="true">⌄</span></button>
-                <label class="composer-setting" title="Reasoning effort. Changing it continues this conversation with the selected reasoning level."><svg class="i" aria-hidden="true"><use href="#i-sparkle"/></svg><span class="sr-only">Reasoning level</span><select id="composer-reasoning" aria-label="Reasoning level"><option value="default">Provider default</option></select></label>
-                <label class="composer-setting" title="Auto edits approves file changes. YOLO approves all local commands and scripts, including destructive actions. Web and browser permissions remain separate."><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><span class="sr-only">Permission mode</span><select id="composer-mode" aria-label="Permission mode"><option value="ask">Ask before changes</option><option value="auto-edits">Auto edits</option><option value="yolo">YOLO</option></select></label>
+                <label id="reasoning-field" class="composer-setting" title="Reasoning effort. Changing it continues this conversation with the selected reasoning level."><svg class="i" aria-hidden="true"><use href="#i-sparkle"/></svg><span class="sr-only">Reasoning level</span><select id="composer-reasoning" aria-label="Reasoning level"><option value="default">Provider default</option></select></label>
+                <label class="composer-setting" title="Auto edits approves file changes. YOLO approves all local commands and scripts, including destructive actions. Web, browser and MCP permissions remain separate."><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><span class="sr-only">Permission mode</span><select id="composer-mode" aria-label="Permission mode"><option value="ask">Ask before changes</option><option value="auto-edits">Auto edits</option><option value="yolo">Allow all commands</option></select></label>
                 <label class="composer-setting" title="Mission lets you discuss the objective with a coordinator before starting workers."><span class="sr-only">Conversation mode</span><select id="composer-execution" aria-label="Conversation mode"><option value="solo">Solo</option><option value="mission">Mission</option></select></label>
                 <span id="composer-target" class="composer-target"></span><button type="button" id="composer-usage" class="link-btn hidden">Using ChatGPT plan · Manage usage</button>
               </div>
-              <p id="mission-help" class="field-help hidden"></p>
-              <button id="refresh-mission" class="link-btn hidden" type="button">Refresh project status</button>
-              <details id="mission-options" class="mission-options hidden"><summary>Mission options</summary><div class="mission-fields">
-                <label>Worker profile<select id="mission-worker" aria-label="Worker profile"><option value="">Current model</option></select></label>
-                <label>Auditor profile<select id="mission-auditor" aria-label="Auditor profile"><option value="">Current model</option></select></label>
-                <label>Workers<select id="mission-workers" aria-label="Worker count"><option value="1">1</option><option value="2">Up to 2</option></select></label>
-              </div></details>
+              <div id="mission-bar" class="mission-bar hidden">
+                <button type="button" class="mission-options" id="mission-options" aria-haspopup="dialog" aria-label="Mission options"><svg class="i" aria-hidden="true"><use href="#i-tune"/></svg><span id="mission-summary">Standard · 1 worker</span></button>
+                <p id="mission-help" class="field-help"></p>
+                <button id="refresh-mission" class="icon-btn sm" type="button" aria-label="Refresh project status" title="Refresh project status"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+              </div>
               <div id="image-attachments" class="image-attachments hidden" aria-label="Attached images"></div>
               <p id="image-error" class="field-help form-error hidden" role="status"></p>
               <input id="image-picker" class="hidden" type="file" accept="image/png,image/jpeg,image/webp" multiple>
@@ -220,7 +223,64 @@
       <button type="button" id="refresh-model-catalog" class="link-btn">Refresh models</button>
       <div id="model-options" class="model-options" aria-label="Available models"></div>
     </div>
-    <footer class="dlg-foot"><button type="button" id="configure-model" class="btn btn-soft">Configure a model…</button></footer>
+    <footer class="dlg-foot split">
+      <button type="button" id="configure-model" class="btn btn-ghost">Edit current provider</button>
+      <button type="button" id="add-model-provider" class="btn btn-soft">+ Add a provider</button>
+    </footer>
+  </dialog>
+
+  <dialog id="mcp-dialog" class="dialog dialog-wide" aria-labelledby="mcp-title">
+    <header class="dlg-head">
+      <span class="dlg-mark"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg></span>
+      <div class="dlg-titles"><h2 id="mcp-title">MCP servers</h2><p id="mcp-host"></p></div>
+      <button type="button" class="icon-btn" id="close-mcp" aria-label="Close MCP servers"><svg class="i"><use href="#i-x"/></svg></button>
+    </header>
+    <div class="dlg-body">
+      <div id="mcp-servers"></div>
+      <p class="field-help" id="mcp-note" role="status"></p>
+      <details class="mcp-guide"><summary>Manage servers on the project host</summary>
+        <p>Use the host terminal to add a trusted server. Open a new connection to load config changes.</p>
+        <pre>sui mcp add --help
+sui mcp list
+sui mcp tools NAME</pre>
+        <p>Only the last command connects to the named server. It lists available tools without invoking one.</p>
+      </details>
+    </div>
+    <footer class="dlg-foot"><button id="mcp-done" class="btn btn-soft" type="button">Done</button></footer>
+  </dialog>
+
+  <dialog id="mission-settings" class="dialog dialog-wide" aria-labelledby="mission-title">
+    <form id="mission-form">
+      <header class="dlg-head">
+        <span class="dlg-mark"><svg class="i" aria-hidden="true"><use href="#i-branch"/></svg></span>
+        <div class="dlg-titles"><h2 id="mission-title">Mission options</h2><p id="mission-description">Workers run commands automatically on a copy of your last Git commit. Review changes before merging.</p></div>
+        <button type="button" id="close-mission-settings" class="icon-btn" aria-label="Close Mission options"><svg class="i"><use href="#i-x"/></svg></button>
+      </header>
+      <div class="dlg-body">
+        <div class="mission-fields">
+          <label class="field"><span>How long can Sui work?</span><select id="mission-duration">
+            <option value="0">Standard</option><option value="30">Persistent · 30 min</option><option value="60">Persistent · 1 hour</option><option value="180">Persistent · 3 hours</option><option value="360">Persistent · 6 hours</option><option value="720">Persistent · 12 hours</option><option value="1440">Persistent · 24 hours</option>
+          </select></label>
+          <label class="field"><span>Work in parallel</span><select id="mission-workers" aria-label="Worker count"><option value="1">1 worker</option><option value="2">Up to 2 workers</option><option value="3">Up to 3 workers</option><option value="4">Up to 4 workers</option></select></label>
+        </div>
+        <div id="mission-budget" class="mission-budget hidden">
+          <label class="field"><span>Request limit</span><input type="number" id="mission-requests" value="500" min="1" max="10000" step="1" required></label>
+          <p>All workers and retries share this limit. More requests can cost more.</p>
+          <label class="mission-background"><input id="mission-background" type="checkbox"><span>Keep working after I disconnect</span></label>
+          <p id="mission-background-info">Keep this connection open to answer permission requests.</p>
+        </div>
+        <details class="more-options" id="mission-more">
+          <summary>Models and required tests <span id="mission-advanced-summary"></span></summary>
+          <div class="mission-fields">
+          <label class="field"><span>Model for workers</span><select id="mission-worker" aria-label="Worker profile"><option value="">Current model</option></select></label>
+          <label class="field"><span>Model for review</span><select id="mission-auditor" aria-label="Auditor profile"><option value="">Current model</option></select></label>
+        </div>
+        <label class="field" id="mission-check-field"><span>Required checks <em>Optional · one command per line</em></span><textarea class="field-input" id="mission-acceptance" rows="3" placeholder="npm test&#10;npm run build" spellcheck="false"></textarea></label>
+        <p class="field-help" id="mission-check-info">Every command must pass on the combined changes before approval. Leave secrets out of commands.</p>
+        </details>
+      </div>
+      <footer class="dlg-foot split"><button class="btn btn-ghost" id="mission-cancel" type="button">Cancel</button><button class="btn btn-primary" id="mission-apply" type="submit">Apply options</button></footer>
+    </form>
   </dialog>
 
   <dialog id="mission-review" class="dialog dialog-review" aria-labelledby="review-title">
@@ -251,7 +311,7 @@
         </div>
         <label id="host-label" class="field hidden"><span>Host name or SSH alias</span><input id="host" placeholder="you@dev-machine" autocomplete="off" spellcheck="false"></label>
         <div class="workspace-picker">
-          <span class="picker-label">Workspace</span>
+          <span class="picker-label">Project folder</span>
           <button type="button" id="browse-workspace" class="btn btn-soft"><svg class="i"><use href="#i-folder"/></svg><span id="browse-workspace-label">Connect &amp; choose folder</span></button>
           <p id="workspace-selected" class="selected-path hidden"></p>
           <label id="recent-workspaces-label" class="field hidden"><span>Recent folders on this host</span><select id="recent-workspaces"><option value="">Choose a recent folder…</option></select></label>
@@ -271,18 +331,18 @@
           <details id="manual-workspace"><summary>Enter a path manually</summary><label class="field"><span class="sr-only">Workspace path</span><input id="workspace" placeholder="/home/you/projects/my-app" autocomplete="off" spellcheck="false"></label></details>
         </div>
         <div class="host-picker">
-          <label class="field"><span>Model profile</span><select id="saved-profile"><option value="">Choose a saved profile…</option></select></label>
+          <label class="field"><span>Which AI should help?</span><select id="saved-profile"><option value="">Choose a saved profile…</option></select></label>
           <button type="button" id="refresh-profiles" class="icon-btn" aria-label="Reload model profiles"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg></button>
           <p id="profiles-status" class="field-help" role="status"></p>
         </div>
-        <details><summary>Enter a profile name manually</summary><label class="field"><span>Profile name</span><input id="profile" value="codex" placeholder="codex" autocomplete="off" required></label></details>
+        <details class="more-options" id="manual-profile"><summary>Enter a profile name manually</summary><label class="field"><span>Profile name</span><input id="profile" value="" placeholder="codex" autocomplete="off" required></label></details>
         <button type="button" id="show-model-setup" class="link-btn">+ Add a provider</button>
-        <p class="field-help">SSH uses your keys and host verification. New host keys are saved on first connection; changed keys are rejected.</p>
+        <p class="field-help" id="ssh-notice">Sui remembers the host key on first connection and rejects changed keys.</p>
         <button type="button" id="install-remote" class="link-btn"><svg class="i"><use href="#i-download"/></svg>Install or update SUI on SSH host</button>
         <p id="connect-context" class="field-help hidden" role="status"></p>
         <div id="connect-error" class="form-error hidden" role="alert"></div>
       </div>
-      <footer class="dlg-foot"><button type="submit" id="connect-button" class="btn btn-primary btn-lg" disabled><span>Open workspace</span><svg class="i"><use href="#i-arrow-right"/></svg></button></footer>
+      <footer class="dlg-foot"><p class="field-help" id="connect-next" role="status"></p><button type="submit" id="connect-button" class="btn btn-primary btn-lg" disabled><span>Open workspace</span><svg class="i"><use href="#i-arrow-right"/></svg></button></footer>
     </form>
   </dialog>
 
@@ -295,19 +355,21 @@
   </dialog>
   <dialog id="provider-dialog" class="dialog" aria-labelledby="provider-title">
     <header class="dlg-head">
-      <div class="dlg-titles"><h2 id="provider-title">Add a provider</h2><p>Connect an account or configure API access on your workspace host.</p></div>
+      <button type="button" id="provider-back" class="icon-btn" aria-label="Back to project"><svg class="i"><use href="#i-arrow-left"/></svg></button>
+      <div class="dlg-titles"><h2 id="provider-title">Add a provider</h2><p id="provider-location"></p></div>
       <button type="button" id="close-provider" class="icon-btn" aria-label="Close provider setup"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     </header>
     <div class="dlg-body">
         <div id="model-setup" class="model-setup">
           <label class="field"><span>Provider</span><select id="model-kind"><option value="chatgpt">ChatGPT · Sign in</option><option value="openai-responses">OpenAI API · API key</option><option value="ollama">Ollama · Local models</option><option value="chat-completions">Other OpenAI-compatible API</option><option value="responses-compatible">Other Responses API</option></select></label>
-          <label class="field"><span>Save as profile</span><input id="setup-profile" value="chatgpt" placeholder="chatgpt" autocomplete="off" maxlength="64"></label>
+          <label class="field"><span>Saved name</span><input id="setup-profile" value="chatgpt" placeholder="chatgpt" autocomplete="off" maxlength="64" aria-describedby="profile-name-help"></label>
+          <p id="profile-name-help" class="field-help"></p>
           <div id="chatgpt-setup" class="provider-fields">
             <p class="field-help">Connect an eligible ChatGPT plan in your browser. No API key needed. Credentials stay on the workspace host.</p>
             <button type="button" id="chatgpt-login" class="btn btn-soft">Continue with ChatGPT</button>
             <button type="button" id="cancel-sign-in" class="link-btn hidden">Cancel sign-in</button>
             <p id="chatgpt-status" class="field-help" role="status"></p>
-            <p class="field-help">Sign in once. All account models are available from the model picker beside the message box.</p>
+
             <div class="provider-actions"><button type="button" id="reload-chatgpt-models" class="link-btn">Refresh models</button><button type="button" id="chatgpt-usage" class="link-btn">Manage usage</button><button type="button" id="chatgpt-logout" class="link-btn hidden">Sign out</button></div>
           </div>
           <div id="api-setup" class="provider-fields hidden">
@@ -321,13 +383,61 @@
     </div>
   </dialog>
 
-  <dialog id="appearance-dialog" class="dialog dialog-wide" aria-labelledby="appearance-title">
+  <dialog id="appearance-dialog" class="dialog settings" aria-labelledby="appearance-title">
     <header class="dlg-head">
-      <div class="dlg-mark"><svg class="i"><use href="#i-slime"/></svg></div>
-      <div class="dlg-titles"><h2 id="appearance-title">Appearance &amp; companion</h2><p>Make SUI yours. These choices stay on this device.</p></div>
-      <button type="button" id="close-appearance" class="icon-btn" aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      <div class="dlg-titles"><h2 id="appearance-title">Settings</h2></div>
+      <button type="button" id="close-appearance" class="icon-btn" aria-label="Close settings"><svg class="i"><use href="#i-x"/></svg></button>
     </header>
-    <div class="dlg-body ap">
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="Settings sections">
+        <button id="tab-chat" aria-controls="settings-chat" aria-current="page" type="button"><svg class="i"><use href="#i-chat"/></svg>Chat</button>
+        <button id="tab-access" aria-controls="settings-access" type="button"><svg class="i"><use href="#i-shield"/></svg>Permissions</button>
+        <button id="tab-display" aria-controls="settings-display" type="button"><svg class="i"><use href="#i-sun"/></svg>Appearance</button>
+        <button id="tab-pet" aria-controls="settings-pet" type="button"><svg class="i"><use href="#i-slime"/></svg>Companion</button>
+      </nav>
+      <div class="settings-content">
+        <section id="settings-chat" aria-labelledby="tab-chat" class="settings-section">
+          <div class="settings-intro"><h3>Current chat</h3><p id="settings-project"></p></div>
+          <div class="settings-notice hidden" id="settings-offline">
+            <p>Open a project to choose a model and permissions.</p>
+            <button class="btn btn-soft" type="button" id="settings-connect">Open a project</button>
+          </div>
+          <div class="settings-fields" id="settings-fields">
+            <button id="settings-model" class="settings-open" type="button">
+              <span><strong>Model</strong><small id="settings-model-name"></small></span>
+              <svg class="i" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+            </button>
+            <label class="settings-row" id="settings-effort">
+              <span><strong>Reasoning</strong><small>How much the model thinks per reply.</small></span>
+              <select id="settings-reasoning"></select>
+            </label>
+            <label class="settings-row">
+              <span><strong>Work mode</strong><small id="settings-work-help"></small></span>
+              <select id="settings-execution"></select>
+            </label>
+            <button id="settings-options" class="settings-open hidden" type="button">
+              <span><strong>Mission options</strong><small id="settings-mission-summary"></small></span>
+              <svg class="i" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+            </button>
+          </div>
+          <p class="field-help" id="settings-busy" role="status"></p>
+        </section>
+        <section id="settings-access" aria-labelledby="tab-access" class="settings-section hidden">
+          <div class="settings-intro"><h3>Permissions</h3><p id="settings-access-help">Choose what Sui can do in this chat.</p></div>
+          <fieldset id="settings-grants">
+            <legend class="sr-only">Local actions in Solo</legend>
+            <label><input type="radio" name="settings-approval" value="ask"><span><strong>Ask before changes</strong><small>Review file edits and commands first.</small></span></label>
+            <label><input type="radio" name="settings-approval" value="auto-edits"><span><strong>Allow file edits</strong><small>Still ask before running commands.</small></span></label>
+            <label><input type="radio" name="settings-approval" value="yolo"><span><strong>Allow all local commands</strong><small>Includes scripts that can delete files. Use only with trusted projects.</small></span></label>
+          </fieldset>
+          <p id="settings-access-status" class="field-help" role="status"></p>
+          <button id="settings-mcp" type="button" class="settings-open">
+            <span><strong>Connected tools (MCP)</strong><small id="settings-mcp-summary">Separate permissions for each server.</small></span>
+            <svg class="i" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+          </button>
+        </section>
+        <section class="settings-section ap hidden" id="settings-display" aria-labelledby="tab-display">
+          <div class="settings-intro"><h3>Appearance</h3><p>On this device, across all projects.</p></div>
       <section class="ap-group">
         <h3>Theme</h3>
         <div class="segmented" role="radiogroup" aria-label="Theme">
@@ -343,8 +453,11 @@
           <label><input type="radio" name="motion" value="calm"><span>Calm</span></label>
           <label><input type="radio" name="motion" value="off"><span>Off</span></label>
         </div>
-        <p class="ap-help">Calm keeps the companion in place; Off is fully static. Follows your system's reduced-motion setting until you choose.</p>
+        <p class="ap-help">Calm keeps the companion in place. Off stops animation.</p>
       </section>
+        <button class="link-btn" id="motion-system" type="button">Follow system motion settings</button>
+        </section>
+        <section class="settings-section ap hidden" id="settings-pet" aria-labelledby="tab-pet">
       <section class="ap-group ap-pet">
         <div class="ap-pet-head">
           <h3>Companion</h3>
@@ -379,8 +492,11 @@
           <label class="switch"><input type="checkbox" id="pet-follow"><span class="track" aria-hidden="true"></span><span class="switch-label">Follow my cursor</span></label>
         </div>
       </section>
+        <button type="button" id="pet-reset" class="link-btn">Reset companion</button>
+        </section>
+      </div>
     </div>
-    <footer class="dlg-foot split"><button type="button" id="pet-reset" class="link-btn">Reset companion</button><button type="button" id="done-appearance" class="btn btn-primary">Done</button></footer>
+    <footer class="dlg-foot split"><span id="settings-scope" class="field-help" role="status"></span><button type="button" id="done-appearance" class="btn btn-primary">Done</button></footer>
   </dialog>
 
   <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>

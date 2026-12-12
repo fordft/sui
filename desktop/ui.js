@@ -86,7 +86,16 @@
   // ── dialogs ───────────────────────────────────────────────────────────
 
   function openDialog(dialog) {
-    if (!dialog.open) dialog.showModal();
+    // One native dialog at a time. Keep the former page's fields in place
+    // while navigating to another step (e.g. choosing a provider).
+    for (const other of document.querySelectorAll('dialog[open]')) {
+      if (other !== dialog) other.close();
+    }
+    if (!dialog.open) {
+      dialog.showModal();
+      const body = dialog.querySelector('.dlg-body');
+      if (body) body.scrollTop = 0;
+    }
     notify();
   }
   const overlayActive = () => document.querySelector('dialog[open]') !== null;
@@ -131,6 +140,8 @@
     const check = (name, value) => { const el = document.querySelector(`input[name="${name}"][value="${value}"]`); if (el) el.checked = true; };
     check('theme', prefs.theme);
     check('motion', motionOf());
+    $('motion-system').disabled = !prefs.motion;
+    $('motion-system').textContent = prefs.motion ? 'Follow system motion settings' : 'Following system motion settings';
     check('pet-color', prefs.pet.color);
     check('pet-acc', prefs.pet.accessory);
     check('pet-size', prefs.pet.size);
@@ -153,12 +164,13 @@
 
   function wireAppearance() {
     buildAppearance();
-    const open = () => { syncAppearance(); openDialog($('appearance-dialog')); };
+    const open = () => { syncAppearance(); window.SuiSettings.open(); };
     for (const id of ['open-appearance', 'sb-appearance']) $(id).addEventListener('click', open);
     for (const id of ['close-appearance', 'done-appearance']) $(id).addEventListener('click', () => $('appearance-dialog').close());
     const onRadio = (name, fn) => document.querySelectorAll(`input[name="${name}"]`).forEach(el => el.addEventListener('change', () => el.checked && fn(el.value)));
     onRadio('theme', v => { prefs.theme = v; save(); applyTheme(); });
-    onRadio('motion', v => { prefs.motion = v; save(); applyMotion(); });
+    onRadio('motion', v => { prefs.motion = v; save(); applyMotion(); syncAppearance(); });
+    $('motion-system').addEventListener('click', () => { prefs.motion = null; save(); applyMotion(); syncAppearance(); });
     onRadio('pet-color', v => setPet({ color: v }));
     onRadio('pet-acc', v => setPet({ accessory: v }));
     onRadio('pet-size', v => setPet({ size: v }));
@@ -223,7 +235,7 @@
     for (const el of document.querySelectorAll('[data-tip]')) el.title = el.dataset.tip + (el.dataset.key ? ` (${fmtKey(el.dataset.key)})` : '');
     for (const el of document.querySelectorAll('[data-kbd]')) el.textContent = fmtKey(el.dataset.kbd);
     $('local-label').textContent = localLabel();
-    $('connect-lead').textContent = `Work on ${localLabel().replace(/^This/, 'this')} or connect to a machine over SSH. The SUI agent runs where your code lives.`;
+    $('connect-lead').textContent = 'Choose where your files live, then pick a folder and a model.';
 
     applyTheme();
     root.dataset.pet = prefs.pet.on ? 'on' : 'off';

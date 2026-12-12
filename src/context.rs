@@ -95,7 +95,7 @@ impl<'a> Compiled<'a> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.tail.is_empty()
+        self.head.is_empty() && self.tail.is_empty() && self.suffix.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Message> {
@@ -145,42 +145,108 @@ pub fn compile<'a>(history: &'a [Message], system: &str, guidance: Option<&str>)
 pub struct LayerHashes {
     pub static_prefix: String,
     pub tool_schema: String,
+    pub schema_tokens: usize,
     pub epoch_prefix: Option<String>,
 }
 
 pub fn layer_hashes(tools: &[Value], system: &str) -> LayerHashes {
+    let schema = serde_json::to_vec(tools).expect("tool schemas are JSON values");
     LayerHashes {
         static_prefix: sha256_hex(system.as_bytes()),
-        tool_schema: sha256_hex(serde_json::to_string(tools).unwrap_or_default().as_bytes()),
+        tool_schema: sha256_hex(&schema),
+        schema_tokens: schema.len() / 4,
         epoch_prefix: epoch_segment().map(|s| sha256_hex(s.as_bytes())),
     }
 }
 
-/// Hash of the fully-serialized request — changes every turn as history
-/// grows (normal); drift in EARLY layers is what matters. Serialization
-/// streams straight into the hasher — same digest as hashing the
-/// to_string bytes, without materializing the full request body twice.
+#[derive(Clone, Default)]
+struct HashSink(Sha256);
+impl std::io::Write for HashSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reference implementation, also usable with non-append-only input.
 pub fn request_fingerprint(messages: &Compiled<'_>) -> String {
-    struct Sink(Sha256);
-    impl std::io::Write for Sink {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.update(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut h = Sink(Sha256::new());
-    let _ = serde_json::to_writer(&mut h, messages);
+    let mut sink = HashSink::default();
+    serde_json::to_writer(&mut sink, messages).expect("messages serialize");
     for (index, message) in messages.iter().enumerate() {
-        if let Message::Assistant { response_items, .. } = message {
-            if !response_items.is_empty() {
-                let _ = serde_json::to_writer(&mut h, &("responses-replay", index, response_items));
-            }
+        append_replay(&mut sink, index, message);
+    }
+    format!("{:x}", sink.0.finalize())
+}
+
+fn append_replay(sink: &mut HashSink, index: usize, message: &Message) {
+    if let Message::Assistant { response_items, .. } = message {
+        if !response_items.is_empty() {
+            serde_json::to_writer(sink, &("responses-replay", index, response_items))
+                .expect("Responses replay serializes");
         }
     }
-    format!("{:x}", h.0.finalize())
+}
+
+/// Per-agent memo of the JSON array *before* its closing bracket. Only
+/// the owning Agent can use it, and must reset on a new system or history
+/// epoch. No serialized transcript copy, cached tools, or credentials.
+#[derive(Default)]
+pub(crate) struct RequestPrefix {
+    sink: HashSink,
+    count: usize,
+    estimated_chars: usize,
+    replay: Vec<usize>,
+}
+impl RequestPrefix {
+    pub(crate) fn measure(&mut self, req: &Compiled<'_>) -> (usize, String) {
+        if self.count == 0 {
+            self.sink = HashSink::default();
+            self.sink.0.update(b"[");
+        }
+        let prefix_len = req.head.len() + req.tail.len();
+        debug_assert!(self.count <= prefix_len);
+        for (i, message) in req.head.iter().chain(req.tail).enumerate().skip(self.count) {
+            push_json(&mut self.sink, i, message);
+            self.estimated_chars += message_chars(message);
+            if matches!(message,Message::Assistant{response_items,..} if !response_items.is_empty())
+            {
+                self.replay.push(i);
+            }
+            self.count += 1;
+        }
+        // Temporary compaction instructions must not pollute the next call.
+        let mut hash = self.sink.clone();
+        let mut chars = self.estimated_chars;
+        for (i, message) in req.suffix.iter().enumerate() {
+            push_json(&mut hash, prefix_len + i, message);
+            chars += message_chars(message);
+        }
+        hash.0.update(b"]");
+        // Responses-only data comes after the complete JSON array on the
+        // existing fingerprint wire. Preserve its original message indices.
+        for &i in &self.replay {
+            let message = if i < req.head.len() {
+                &req.head[i]
+            } else {
+                &req.tail[i - req.head.len()]
+            };
+            append_replay(&mut hash, i, message);
+        }
+        for (i, message) in req.suffix.iter().enumerate() {
+            append_replay(&mut hash, prefix_len + i, message);
+        }
+        (chars / 4, format!("{:x}", hash.0.finalize()))
+    }
+}
+
+fn push_json(hash: &mut HashSink, index: usize, message: &Message) {
+    if index > 0 {
+        hash.0.update(b",");
+    }
+    serde_json::to_writer(hash, message).expect("messages serialize");
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -194,48 +260,44 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Sums field lengths directly — equivalent to the serialized size within
 /// a few percent, without a JSON pass per turn.
 pub fn estimate_tokens(messages: &Compiled<'_>) -> usize {
-    const OVERHEAD: usize = 24; // role tag, keys, escapes — per-message JSON envelope
-    messages
-        .iter()
-        .map(|m| {
-            OVERHEAD
-                + match m {
-                    Message::System { content } => content.len(),
-                    Message::User { content } => content.estimated_chars(),
-                    Message::Assistant {
-                        content,
-                        tool_calls,
-                        reasoning_content,
-                        response_items,
-                    } => {
-                        content.as_deref().unwrap_or("").len()
-                            + reasoning_content.as_deref().unwrap_or("").len()
-                            + tool_calls
-                                .as_deref()
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(|t| {
-                                    // 40 ≈ the {"id":,"type":,"function":
-                                    // {"name":,"arguments":}} envelope —
-                                    // missing it undercounts every call
-                                    40 + t.id.len()
-                                        + t.function.name.len()
-                                        + t.function.arguments.len()
-                                })
-                                .sum::<usize>()
-                            + response_items
-                                .iter()
-                                .map(|v| v.to_string().len())
-                                .sum::<usize>()
-                    }
-                    Message::Tool {
-                        tool_call_id,
-                        content,
-                    } => tool_call_id.len() + content.len(),
-                }
-        })
-        .sum::<usize>()
-        / 4
+    messages.iter().map(message_chars).sum::<usize>() / 4
+}
+
+fn message_chars(m: &Message) -> usize {
+    const OVERHEAD: usize = 24;
+    OVERHEAD
+        + match m {
+            Message::System { content } => content.len(),
+            Message::User { content } => content.estimated_chars(),
+            Message::Assistant {
+                content,
+                tool_calls,
+                reasoning_content,
+                response_items,
+            } => {
+                content.as_deref().unwrap_or("").len()
+                    + reasoning_content.as_deref().unwrap_or("").len()
+                    + tool_calls
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| {
+                            // 40 ≈ the {"id":,"type":,"function":
+                            // {"name":,"arguments":}} envelope —
+                            // missing it undercounts every call
+                            40 + t.id.len() + t.function.name.len() + t.function.arguments.len()
+                        })
+                        .sum::<usize>()
+                    + response_items
+                        .iter()
+                        .map(|v| v.to_string().len())
+                        .sum::<usize>()
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => tool_call_id.len() + content.len(),
+        }
 }
 
 /// Largest index ≤ `i` that falls on a UTF-8 char boundary of `s`.
@@ -246,4 +308,95 @@ pub(crate) fn floor_char_boundary(s: &str, mut i: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FunctionCall, ToolCall};
+    use serde_json::json;
+
+    #[test]
+    fn append_only_measurement_matches_full_wire_with_opaque_items_and_transient_suffixes() {
+        let mut prefix = RequestPrefix::default();
+        let mut history = vec![];
+        for turn in 0..35 {
+            history.push(Message::User {
+                content: format!("Task {turn}\nทดสอบ 🧑‍💻").into(),
+            });
+            history.push(Message::Assistant {
+                content: Some("compute".into()),
+                reasoning_content: Some("intermediate state".into()),
+                tool_calls: Some(vec![ToolCall {
+                    kind: "function".into(),
+                    id: turn.to_string(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    },
+                }]),
+                response_items: vec![
+                    json!({"type":"reasoning","encrypted_content":format!("opaque-{turn}")}),
+                ],
+            });
+            history.push(Message::Tool {
+                content: "line\n\t\"more\"".into(),
+                tool_call_id: turn.to_string(),
+            });
+            for extra in [false, true, false] {
+                let mut view = compile(&history, "agent", Some("project"));
+                if extra {
+                    view = view.append(Message::User {
+                        content: "compact".into(),
+                    });
+                }
+                let (tokens, fingerprint) = prefix.measure(&view);
+                assert_eq!(tokens, estimate_tokens(&view));
+                let mut bytes = serde_json::to_vec(&view).unwrap();
+                for (i, m) in view.iter().enumerate() {
+                    if let Message::Assistant { response_items, .. } = m {
+                        bytes.extend(
+                            serde_json::to_vec(&("responses-replay", i, response_items)).unwrap(),
+                        );
+                    }
+                }
+                assert_eq!(fingerprint, sha256_hex(&bytes));
+                assert_eq!(fingerprint, request_fingerprint(&view));
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_history_cost() {
+        let mut prefix = RequestPrefix::default();
+        let mut history = vec![];
+        let mut full = std::time::Duration::ZERO;
+        let mut incremental = std::time::Duration::ZERO;
+        for i in 0..100 {
+            history.push(Message::User {
+                content: format!("Step {i} {}", "x".repeat(180)).into(),
+            });
+            history.push(Message::Assistant {
+                content: Some("a".repeat(320)),
+                reasoning_content: None,
+                tool_calls: None,
+                response_items: vec![],
+            });
+            history.push(Message::Tool {
+                tool_call_id: i.to_string(),
+                content: "x".repeat(4200),
+            });
+            let view = compile(&history, "system", Some("project guidance"));
+            let t = std::time::Instant::now();
+            let expected = (estimate_tokens(&view), request_fingerprint(&view));
+            full += t.elapsed();
+            let t = std::time::Instant::now();
+            let current = prefix.measure(&view);
+            incremental += t.elapsed();
+            assert_eq!(current, expected);
+        }
+        eprintln!(
+            "100 growing turns, fingerprint + estimate: full {full:?}, incremental {incremental:?}"
+        );
+    }
 }

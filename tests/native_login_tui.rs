@@ -156,3 +156,97 @@ fn custom_saved_key_works_when_editing_a_profile() {
         if key.as_deref() == Some("private-saved-key") && model == "custom-test"
     )));
 }
+
+#[test]
+fn changing_a_saved_server_requires_a_separate_connection() {
+    for action in [Field::Test, Field::Model, Field::Save] {
+        let mut app = app();
+        let original = app.profiles.get_mut("existing").unwrap();
+        original.api_key = Some("only-allowed-on-original".into());
+        let mut f = ProvForm::from_existing("existing", original, false);
+        f.base_url.set("https://other.example/v1");
+        app.modal = Some(Modal::Provider(f));
+        field(&mut app, action);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.modal,Some(Modal::Provider(f)) if f.status.contains("different server"))
+        );
+        assert!(app.effects.is_empty());
+    }
+}
+
+#[test]
+fn selecting_no_auth_ignores_hidden_text_and_old_credentials() {
+    let mut app = app();
+    let p = app.profiles.get_mut("existing").unwrap();
+    p.api_key = Some("old".into());
+    let mut f = ProvForm::from_existing("existing", p, true);
+    f.key.set("hidden");
+    f.auth = sui::tui::app::AuthMode::None;
+    app.modal = Some(Modal::Provider(f));
+    field(&mut app, Field::Test);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.effects.pop(),
+        Some(Effect::Probe { key: None, .. })
+    ));
+    app.probe_done("existing", Err("untrusted error with secret".into()));
+    assert!(
+        matches!(&app.modal,Some(Modal::Provider(f)) if f.status.contains("check the address") && !f.status.contains("secret"))
+    );
+    field(&mut app, Field::Save);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.effects.pop(),
+        Some(Effect::SaveProfile {
+            key: None,
+            key_env: None,
+            keep_key: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn responses_catalog_uses_the_displayed_provider_even_without_a_configured_url() {
+    let mut app = app();
+    let p = app.profiles.get_mut("existing").unwrap();
+    p.kind = Some("openai-responses".into());
+    p.base_url = None;
+    let form = ProvForm::from_existing("existing", p, false);
+    assert_eq!(form.endpoint, "https://api.openai.com/v1/responses");
+    app.modal = Some(Modal::Provider(form));
+    field(&mut app, Field::Model);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.effects.pop(),
+        Some(Effect::FetchModels {
+            transport: Transport::OpenaiResponses,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn save_guides_new_users_instead_of_writing_invalid_profiles() {
+    let mut app = app();
+    let mut f = ProvForm::new(ProvType::Custom);
+    f.name.set("existing");
+    app.modal = Some(Modal::Provider(f));
+    field(&mut app, Field::Save);
+    for (expected, edit) in [("Name in use", 0), ("HTTP(S)", 1), ("Select a model", 2)] {
+        press(&mut app, KeyCode::Enter);
+        assert!(app.effects.is_empty());
+        let Some(Modal::Provider(form)) = &mut app.modal else {
+            panic!("form closed early")
+        };
+        assert!(form.status.contains(expected));
+        match edit {
+            0 => form.name.set("new"),
+            1 => form.base_url.set("http://localhost:9000/v1"),
+            _ => form.model.set("test"),
+        }
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.effects.pop(),Some(Effect::SaveProfile{name,..}) if name=="new"));
+}

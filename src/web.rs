@@ -233,6 +233,12 @@ impl WebService {
         }
     }
 
+    pub(crate) fn destination(&self) -> String {
+        crate::context::sha256_hex(
+            format!("{}:{}", self.cfg.access.name(), self.cfg.endpoint).as_bytes(),
+        )
+    }
+
     pub fn access(&self) -> WebAccess {
         self.cfg.access
     }

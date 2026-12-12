@@ -7,9 +7,25 @@ use sui::{agent, config, context, journal, permission, provider, tools, web};
 
 #[derive(clap::Subcommand)]
 enum Sub {
-    /// Terminal UI (also the default when run bare on a terminal)
-    Tui,
+    /// Manage trusted MCP servers on this machine
+    Mcp {
+        #[command(subcommand)]
+        action: Mcp,
+    },
+    /// Open the terminal interface
+    Tui {
+        /// Prefill the message box. Nothing is sent until you press Enter
+        #[arg(long)]
+        draft: Option<String>,
+    },
+    /// Change settings or see where the terminal gets its current values
+    Settings {
+        /// Print a read-only summary without opening a terminal
+        #[arg(long)]
+        explain: bool,
+    },
     /// JSON-lines desktop transport over stdio (also works through SSH)
+    #[command(hide = true)]
     DesktopBridge {
         #[arg(long)]
         workspace: std::path::PathBuf,
@@ -26,8 +42,12 @@ enum Sub {
         model: Option<String>,
     },
     /// Save a desktop model profile from one private JSON line on stdin
+    #[command(hide = true)]
     DesktopSetup,
+    #[command(hide = true)]
+    DesktopMission,
     /// Private desktop provider setup protocol (local or SSH).
+    #[command(hide = true)]
     DesktopProvider,
     /// Sign in to an account or configure local/custom API access.
     #[command(alias = "login")]
@@ -68,15 +88,119 @@ enum Sub {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum Mcp {
+    /// Share read-only file, symbol and code search with a local MCP host over stdio
+    Serve {
+        /// The only project directory the host may inspect
+        #[arg(long)]
+        workspace: std::path::PathBuf,
+    },
+    /// Show configured aliases, permissions and transports without connecting
+    List,
+    /// Connect to one server and inspect its allowed tools without calling one
+    Tools {
+        server: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Add to the user configuration. Supply arguments after -- for stdio
+    Add {
+        server: String,
+        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        command: Option<std::path::PathBuf>,
+        #[arg(long, conflicts_with = "command", required_unless_present = "command")]
+        url: Option<String>,
+        /// Host environment variable name. Never pass the credential itself
+        #[arg(long, requires = "url")]
+        bearer_env: Option<String>,
+        #[arg(long, value_enum, default_value = "ask")]
+        access: sui::mcp::Access,
+        /// Allowed tool names. Repeat or separate by commas. Required for auto
+        #[arg(long = "tool", value_delimiter = ',')]
+        tools: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout_seconds: u64,
+        /// Skip discovery for legacy servers requiring initialize
+        #[arg(long)]
+        legacy: bool,
+        #[arg(last = true, requires = "command")]
+        args: Vec<String>,
+    },
+    /// Remove an alias from the user configuration
+    Remove { server: String },
+}
+
+async fn mcp_command(
+    action: Mcp,
+    explicit: Option<&std::path::Path>,
+    workspace: Option<&std::path::Path>,
+) -> Result<()> {
+    use sui::mcp::{Client, Registry, Server};
+    if explicit.is_some() && matches!(action, Mcp::Add { .. } | Mcp::Remove { .. }) {
+        anyhow::bail!("MCP add and remove edit only the user configuration. Omit --config");
+    }
+    match action {
+        Mcp::Serve { workspace: root } => {
+            anyhow::ensure!(
+                workspace.is_none(),
+                "specify the workspace once, after mcp serve"
+            );
+            sui::mcp::serve(&root).await?;
+        }
+        Mcp::List => println!(
+            "{}",
+            serde_json::to_string_pretty(&Registry::load(explicit)?.inventory())?
+        ),
+        Mcp::Tools { server, offset } => {
+            let root = workspace
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .canonicalize()?;
+            let mut client = Client::new(Registry::load(explicit)?);
+            println!("{}", client.inspect(&root, &server, offset).await?);
+        }
+        Mcp::Add {
+            server,
+            command,
+            url,
+            bearer_env,
+            access,
+            tools,
+            timeout_seconds,
+            legacy,
+            args,
+        } => {
+            let cfg = Server {
+                command,
+                url,
+                bearer_env,
+                access,
+                tools: tools.into_iter().collect(),
+                timeout_seconds,
+                legacy,
+                args,
+            };
+            sui::mcp::edit(&server, Some(cfg))?;
+            println!("Added {server}. Inspect with sui mcp tools {server}");
+        }
+        Mcp::Remove { server } => {
+            sui::mcp::edit(&server, None)?;
+            println!("Removed {server}. Existing sessions keep their original settings.");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(
     name = "sui",
     version,
-    about = "cache-first multi-agent coding harness (v0: fast path)"
+    about = "A coding agent for your terminal and desktop",
+    after_help = "Get started\n  sui auth codex          Sign in to your account\n  sui                     Open your workspace · type / for commands\n  sui \"Explain the tests\" Ask a single question\n  sui --mission           Plan with the coordinator · /run starts a Mission\n  sui settings            Models, permissions, Mission limits and appearance\n  sui settings --explain  See which settings are in effect\n  sui-mission --help      Run, inspect or resume persistent work\n  sui mcp list            Inspect configured tools"
 )]
 struct Cli {
     /// Desktop protocol guard; prevents old CLIs interpreting setup as a prompt.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..=6))]
+    #[arg(long, global = true, help_heading="Desktop integration", value_parser = clap::value_parser!(u32).range(1..=7))]
     desktop_protocol: Option<u32>,
     #[command(subcommand)]
     sub: Option<Sub>,
@@ -91,19 +215,19 @@ struct Cli {
     /// flags override the profile's values.
     #[arg(long)]
     profile: Option<String>,
-    /// API key (prefer SUI_API_KEY / OPENAI_API_KEY env vars)
+    /// API key (prefer SUI_API_KEY or OPENAI_API_KEY)
     #[arg(long)]
     api_key: Option<String>,
-    /// Config file path (overrides sui.toml discovery)
+    /// Extra trusted settings for one-shot prompts and MCP inspection
     #[arg(long)]
     config: Option<std::path::PathBuf>,
     /// Workspace root (default: cwd)
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
-    /// Auto-approve all tool calls (same as --yolo)
+    /// Auto-approve local tools (same as --yolo)
     #[arg(long, short = 'y', global = true)]
     yes: bool,
-    /// YOLO mode — auto-approve everything, no permission prompts
+    /// Auto-approve local changes and commands. Other permissions stay independent
     #[arg(long, global = true)]
     yolo: bool,
     /// Start the TUI in mission mode (orchestrator → workers → auditor)
@@ -112,20 +236,8 @@ struct Cli {
     /// Resume a recorded native session (exact run ID or "latest"). No old tools are rerun.
     #[arg(long, global = true)]
     resume: Option<String>,
-    /// One-shot prompt; omit to open the TUI (or REPL when not a terminal)
+    /// One-shot prompt. Omit to open the terminal interface
     prompt: Option<String>,
-}
-
-fn validate_setup_url(base: &str) -> Result<()> {
-    let url = reqwest::Url::parse(base)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        anyhow::bail!("use an HTTP(S) base URL without embedded credentials");
-    }
-    Ok(())
 }
 
 async fn setup_endpoint(
@@ -154,7 +266,7 @@ async fn setup_endpoint(
         None if ollama => config::Transport::Ollama.default_url().into(),
         None => prompt("Base URL")?,
     };
-    validate_setup_url(&base)?;
+    config::validate_setup_url(&base)?;
     let model: String = match model.filter(|m| !m.trim().is_empty()) {
         Some(model) => model.into(),
         None => {
@@ -195,10 +307,18 @@ async fn main() -> Result<()> {
     if cli.desktop_protocol.is_some()
         && !matches!(
             cli.sub,
-            Some(Sub::DesktopBridge { .. } | Sub::DesktopSetup | Sub::DesktopProvider)
+            Some(
+                Sub::DesktopBridge { .. }
+                    | Sub::DesktopSetup
+                    | Sub::DesktopProvider
+                    | Sub::DesktopMission
+            )
         )
     {
         anyhow::bail!("Desktop protocol requires a desktop command; update SUI on this host");
+    }
+    if let Some(Sub::Mcp { action }) = cli.sub {
+        return mcp_command(action, cli.config.as_deref(), cli.workspace.as_deref()).await;
     }
     if let Some(Sub::DesktopBridge {
         workspace,
@@ -219,6 +339,13 @@ async fn main() -> Result<()> {
         )
         .await;
     }
+    if let Some(Sub::DesktopMission) = &cli.sub {
+        anyhow::ensure!(
+            cli.desktop_protocol == Some(7),
+            "private Desktop protocol required"
+        );
+        return sui::mission::background::run_from_pipe().await;
+    }
     if let Some(Sub::DesktopSetup) = &cli.sub {
         return sui::desktop_bridge::setup();
     }
@@ -228,13 +355,42 @@ async fn main() -> Result<()> {
     if cli.prompt.as_deref() == Some("acp-bridge") {
         anyhow::bail!("ACP agents and acp-bridge have been removed; use Sui's native profiles");
     }
-    if let Some(Sub::Tui) = &cli.sub {
-        return sui::tui::run_with_resume(
-            cli.mission,
-            cli.yes || cli.yolo,
-            cli.resume,
-            cli.workspace,
-        )
+    if matches!(cli.sub, Some(Sub::Tui { .. } | Sub::Settings { .. }))
+        || (cli.sub.is_none() && cli.prompt.is_none() && std::io::stdin().is_terminal())
+    {
+        if cli.config.is_some()
+            || cli.base_url.is_some()
+            || cli.model.is_some()
+            || cli.api_key.is_some()
+        {
+            anyhow::bail!("The terminal uses saved profiles. Run sui settings to add one, then use sui --profile NAME. Use --config or endpoint overrides with a one-shot prompt.");
+        }
+        let settings = matches!(cli.sub, Some(Sub::Settings { .. }));
+        if settings
+            && (matches!(cli.sub, Some(Sub::Settings { explain: true }))
+                || !std::io::stdin().is_terminal()
+                || !std::io::stdout().is_terminal())
+        {
+            return sui::tui::settings::explain(
+                cli.workspace,
+                cli.profile,
+                cli.mission,
+                cli.yes || cli.yolo,
+            );
+        }
+        return sui::tui::launch(sui::tui::Launch {
+            force_mission: cli.mission,
+            yolo: cli.yes || cli.yolo,
+            resume: cli.resume,
+            workspace: cli.workspace,
+            profile: cli.profile,
+            draft: if let Some(Sub::Tui { draft }) = cli.sub {
+                draft
+            } else {
+                None
+            },
+            settings,
+        })
         .await;
     }
     if let Some(Sub::Auth {
@@ -316,17 +472,6 @@ async fn main() -> Result<()> {
         println!("\nReview before sharing: the report may contain project code and commands.");
         return Ok(());
     }
-    // Bare `sui` on a terminal opens the TUI — the headless path is for
-    // one-shot prompts and non-interactive (piped/scripted) use.
-    if cli.prompt.is_none() && std::io::stdin().is_terminal() {
-        return sui::tui::run_with_resume(
-            cli.mission,
-            cli.yes || cli.yolo,
-            cli.resume,
-            cli.workspace,
-        )
-        .await;
-    }
     let non_interactive = cli.prompt.is_some() || !std::io::stdin().is_terminal();
     // Explicit flags beat a --profile choice — capture before they move.
     let flag_base = cli.base_url.clone();
@@ -341,6 +486,7 @@ async fn main() -> Result<()> {
         config_path: cli.config.clone(),
         non_interactive,
     })?;
+    let mcp = sui::mcp::Registry::load(cli.config.as_deref())?;
     let saved = cli
         .resume
         .as_ref()
@@ -389,7 +535,9 @@ async fn main() -> Result<()> {
         .with_transport(cfg.transport)
         .with_image_input(cfg.image_input)
         .with_reasoning_effort(cfg.reasoning_effort);
-        if saved.header.signature != sui::session::Signature::current(&provider, &cfg.workspace) {
+        if saved.header.signature
+            != sui::session::Signature::with_mcp(&provider, &cfg.workspace, &mcp)
+        {
             anyhow::bail!("session provider, model, tools or project guidance changed; restore the configuration or start a new session");
         }
         cfg.session_id = saved.header.session_id.clone();
@@ -471,7 +619,8 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|k| context::sha256_hex(k.as_bytes())),
         },
-    );
+    )
+    .with_mcp(mcp);
     if let Some(saved) = &saved {
         agent.restore_session(saved)?;
         agent.jlog("session_resumed", serde_json::json!({"source": saved.id}));

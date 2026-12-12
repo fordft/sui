@@ -49,3 +49,30 @@ test('html in model output is never interpreted', () => {
   assert.ok(tokens.every(t => t.t === 'text'));
   assert.match(tokens.map(t => t.v).join(''), /<img src=x/);
 });
+
+test('streaming replaces only the unfinished suffix and matches a whole render at every split', () => {
+  const { stream } = require('../markdown');
+  const source = [
+    '# Why', 'ข้อความภาษาไทย 🇹🇭', '---later', '', '~~~js', 'const x = 42;', '~~~later',
+    '~~~', '1. write', '  detail', '2. verify', '> quoted', '> more', '',
+    'here', '***rest', '## title', '### last', '', 'emoji 🫧', '', '~~~~', 'a', '~~~', '~~~~'
+  ].join('\r\n') + '\rSolo\n\n';
+  for (const size of [1, 2, 5, 9, 51, 128]) {
+    const append = stream(), seen = [];
+    for (let i = 0; i < source.length; i += size) {
+      const { remove, blocks } = append(source.slice(i, i + size));
+      assert.ok(remove <= 2);
+      seen.splice(seen.length - remove, remove, ...blocks);
+      assert.deepEqual(seen, parse(source.slice(0, i + size)), 'chunk ' + size + ' at ' + i);
+    }
+  }
+});
+
+test('appending to a long reply leaves completed blocks intact', () => {
+  const append = require('../markdown').stream();
+  const all = append('Text\n\n'.repeat(10000));
+  assert.equal(all.blocks.length, 10000);
+  const next = append('more');
+  assert.equal(next.remove, 2);
+  assert.equal(next.blocks.length, 3);
+});

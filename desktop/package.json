@@ -1,19 +1,25 @@
 {
   "name": "sui-desktop",
-  "version": "0.12.11",
+  "version": "0.20.0",
   "private": true,
+  "author": "Sui contributors",
+  "homepage": "https://github.com/fordft/sui",
+  "license": "MIT",
+  "desktopName": "sui-desktop.desktop",
   "description": "SUI Desktop for macOS and Linux",
   "main": "main.js",
   "scripts": {
     "dev": "cargo build --manifest-path ../Cargo.toml --bin sui && node node_modules/electron/install.js && electron .",
+    "demo:terminal": "cargo build --locked --manifest-path ../Cargo.toml --bin sui && node test/terminal-demo.js",
+    "demo": "cargo build --locked --manifest-path ../Cargo.toml --bin sui && node node_modules/electron/install.js && electron test/mission-demo.js",
     "test": "node --test test/*.test.js",
-    "dist:mac": "cargo build --manifest-path ../Cargo.toml --release --bin sui && node node_modules/electron/install.js && electron-builder --mac dmg zip",
-    "dist:linux": "cargo build --manifest-path ../Cargo.toml --release --bin sui && node node_modules/electron/install.js && electron-builder --linux AppImage"
+    "dist:mac": "cargo build --locked --manifest-path ../Cargo.toml --release --bin sui && node node_modules/electron/install.js && electron-builder --mac dmg zip",
+    "dist:linux": "cargo build --locked --manifest-path ../Cargo.toml --release --bin sui && node node_modules/electron/install.js && electron-builder --linux AppImage deb"
   },
   "build": {
     "appId": "dev.sui.desktop",
     "productName": "SUI Desktop",
-    "files": ["main.js", "library.js", "chats.js", "preload.js", "bridge.js", "providers.js", "workspaces.js", "update.js", "index.html", "boot.js", "markdown.js", "pet.js", "ui.js", "review.js", "recovery.js", "app.js", "styles.css", "pet.css", "fonts/*"],
+    "files": ["main.js", "library.js", "chats.js", "preload.js", "bridge.js", "providers.js", "workspaces.js", "update.js", "index.html", "boot.js", "markdown.js", "pet.js", "ui.js", "settings.js", "review.js", "mission.js", "recovery.js", "app.js", "styles.css", "pet.css", "fonts/*"],
     "extraResources": [{"from": "../target/release/sui", "to": "sui"}, {"from": "../install.sh", "to": "install.sh"}],
     "mac": {
       "category": "public.app-category.developer-tools",
@@ -26,11 +32,23 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "notarize": false
     },
-    "linux": {"category": "Development", "target": ["AppImage"]},
+    "linux": {
+      "category": "Development",
+      "target": ["AppImage", "deb"],
+      "maintainer": "Sui contributors <fordft@users.noreply.github.com>",
+      "executableArgs": [],
+      "artifactName": "SUI.Desktop-${version}-linux-${arch}.${ext}"
+    },
     "directories": {"output": "dist"}
   },
   "devDependencies": {
-    "electron": "44.7.1",
-    "electron-builder": "26.15.3"
+    "electron": "44.12.2",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "tar@^7": "8.1.7",
+    "@electron/asar@^3": "4.3.4",
+    "@electron/universal@^2": "3.0.6",
+    "minimatch@^10": "11.0.12"
   }
 }

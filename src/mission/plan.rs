@@ -44,6 +44,31 @@ pub async fn validate(plan: &MissionPlan, repo: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_commands(commands: &[String]) -> Result<()> {
+    if commands.len() > 16
+        || commands
+            .iter()
+            .any(|c| c.trim().is_empty() || c.contains('\0') || c.len() > 4096)
+    {
+        bail!("provide up to 16 nonempty checks of at most 4096 bytes each");
+    }
+    Ok(())
+}
+
+pub fn validate_trusted(paths: &[String]) -> Result<()> {
+    for path in paths {
+        if path.len() > 4096
+            || path.contains('\0')
+            || path
+                .split('/')
+                .any(|p| matches!(p, "" | "." | ".." | ".git"))
+        {
+            bail!("trusted paths must be literal paths inside the repository");
+        }
+    }
+    Ok(())
+}
+
 /// Repo-free plan invariants checked before repository validation.
 pub fn validate_shape(plan: &MissionPlan) -> Result<()> {
     if plan.objective.trim().is_empty() {
@@ -56,6 +81,7 @@ pub fn validate_shape(plan: &MissionPlan) -> Result<()> {
         bail!("plan: {} tasks exceeds cap {MAX_TASKS}", plan.tasks.len());
     }
 
+    validate_commands(&plan.integration_checks)?;
     let mut ids = HashSet::new();
     for t in &plan.tasks {
         // Task ids become worktree dir names (wt_dir.join(&id) — a
@@ -63,9 +89,16 @@ pub fn validate_shape(plan: &MissionPlan) -> Result<()> {
         // git branch names, journal filenames, and session keys. Restrict to a filesystem-and-ref-safe alphabet
         // and reserve the control-plane names so a task can't collide
         // with orchestrator/auditor/escalation session keys.
-        if !valid_task_id(&t.id) || !ids.insert(t.id.clone()) {
+        if !valid_task_id(&t.id) || !ids.insert(t.id.to_ascii_lowercase()) {
             bail!("plan: duplicate or invalid task id '{}'", t.id);
         }
+        if t.objective.trim().is_empty() || t.max_turns == Some(0) {
+            bail!(
+                "plan: task {} needs an objective and a positive turn limit",
+                t.id
+            );
+        }
+        validate_commands(&t.acceptance)?;
         if t.owned_paths.is_empty() {
             bail!("plan: task {} has no owned_paths", t.id);
         }
@@ -76,14 +109,21 @@ pub fn validate_shape(plan: &MissionPlan) -> Result<()> {
             let root = match parse_owned(p) {
                 Owned::Dir(r) | Owned::Exact(r) => r,
             };
-            if root.is_empty() || root == "." || root == "**" {
+            if root.is_empty()
+                || root == "."
+                || root == "**"
+                || root.contains('\0')
+                || root
+                    .split('/')
+                    .any(|component| matches!(component, "" | "." | ".." | ".git"))
+            {
                 bail!("plan: task {} owns the whole tree — must be bounded", t.id);
             }
         }
     }
     for t in &plan.tasks {
         for d in &t.depends_on {
-            if !ids.contains(d) {
+            if !plan.tasks.iter().any(|task| &task.id == d) {
                 bail!("plan: task {} depends on unknown task {}", t.id, d);
             }
             if d == &t.id {
@@ -147,13 +187,20 @@ pub fn validate_shape(plan: &MissionPlan) -> Result<()> {
 /// journal filename, session key. Reserved names are control-plane
 /// session keys — a task using one would hijack the shared pool.
 fn valid_task_id(id: &str) -> bool {
-    const RESERVED: &[&str] = &["orchestrator", "auditor", "escalation"];
+    const RESERVED: &[&str] = &[
+        "orchestrator",
+        "auditor",
+        "escalation",
+        "control",
+        "integration",
+    ];
     !id.is_empty()
         && id.len() <= 64
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && !RESERVED.contains(&id)
+        && !RESERVED.contains(&id.to_ascii_lowercase().as_str())
+        && !id.ends_with("-repair")
 }
 
 /// Parsed `owned_paths` pattern — the single implementation of the

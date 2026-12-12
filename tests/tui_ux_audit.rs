@@ -40,6 +40,7 @@ fn secondary_views_reach_their_tail_and_keep_independent_positions() {
     app.tasks = (0..40)
         .map(|i| TaskRow {
             id: format!("task_{i}"),
+            objective: String::new(),
             status: "done".into(),
             owned: format!("file_{i}"),
             sha: "abcdef".into(),

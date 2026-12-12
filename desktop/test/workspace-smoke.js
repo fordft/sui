@@ -46,6 +46,13 @@ async function run() {
     request.on('data', chunk => { body += chunk; });
     request.on('end', () => {
       modelRequests.push(JSON.parse(body));
+      if (body.includes('ROLE: orchestrator')) {
+        // Keep the Mission active across a real SSH disconnect. A status
+        // refresh must not launch another worker or require a live terminal.
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.write(': waiting\n\n');
+        return;
+      }
       if (failNextRequest) {
         failNextRequest = false;
         response.writeHead(401, { 'content-type': 'application/json' });
@@ -96,7 +103,7 @@ async function run() {
   const ui = code => win.webContents.executeJavaScript(code);
   const waitFor = async (expression, message) => {
     for (let n = 0; n < 200; n++) { if (await ui(expression)) return; await pause(30); }
-    throw new Error(message + ': ' + await ui('JSON.stringify({connection:document.getElementById("connect-error").textContent,provider:document.getElementById("provider-error").textContent,profiles:document.getElementById("profiles-status").textContent,providerOpen:document.getElementById("provider-dialog").open,kind:document.getElementById("model-kind").value,profile:document.getElementById("setup-profile").value,model:document.getElementById("model-id").value,providerBusy,activeRun:state.activeRun})'));
+    throw new Error(message + ': ' + await ui('JSON.stringify({connection:document.getElementById("connect-error").textContent,provider:document.getElementById("provider-error").textContent,profiles:document.getElementById("profiles-status").textContent,providerOpen:document.getElementById("provider-dialog").open,kind:document.getElementById("model-kind").value,profile:document.getElementById("setup-profile").value,model:document.getElementById("model-id").value,providerBusy,activeRun:state.activeRun,mission:document.querySelector(".mission-card")?.innerText,issue:state.missionInfo?.issue,pending:state.missionInfoPending,images:state.images.length})'));
   };
   await waitFor('state.hello !== null && !connectionBusy', 'saved SSH project reconnects automatically');
   const startupRun = await ui('state.hello.run_id');
@@ -204,6 +211,13 @@ async function run() {
   await ui('[...document.querySelectorAll(".model-option")].find(button => button.textContent.includes("another-workspace-model")).click()');
   await waitFor('state.hello?.model === "another-workspace-model" && !connectionBusy', 'model change over SSH');
   assert.equal(modelRequests.length, 2, 'switching models makes no extra model request');
+  await ui('$("open-appearance").click(); $("settings-model").click()');
+  await waitFor('!$("add-model-provider").disabled', 'loaded SSH provider list');
+  await ui('$("add-model-provider").click()');
+  assert.equal(await ui('providerTarget().kind === "ssh" && providerTarget().host === state.target.host'), true, 'provider targets the connected host');
+  assert.equal(await ui('document.querySelectorAll("dialog[open]").length'), 1);
+  await ui('$("provider-back").click(); $("close-model-picker").click(); $("done-appearance").click()');
+  assert.equal(await ui('document.querySelectorAll("dialog[open]").length'), 0);
   assert.ok(await ui('state.hello.continuation.entries.some(e => e.content.includes("SSH screenshot"))'), 'switching preserves conversation text');
   assert.equal(await ui('document.getElementById("message").value'), 'Keep this draft');
   assert.equal(await ui('state.conversationMode'), 'mission');
@@ -228,6 +242,7 @@ async function run() {
   assert.equal(modelRequests.length, 4);
   await ui('document.getElementById("message").value="Keep my newer draft"; [...document.querySelectorAll(".recovery-card button")].find(button => button.textContent === "Configure provider").click()');
   await waitFor('document.getElementById("provider-dialog").open && !document.getElementById("save-model").disabled', 'repair the existing provider');
+  assert.equal(await ui('document.querySelectorAll("dialog[open]").length'), 1, 'remote account setup replaces the connection form');
   await ui('document.getElementById("save-model").click()');
   await waitFor('!document.getElementById("provider-dialog").open && !document.getElementById("connect-button").disabled', 'provider saved');
   assert.equal(await ui('document.getElementById("connect-button").textContent'), 'Resume chat');
@@ -397,6 +412,23 @@ async function run() {
   assert.equal(await ui('document.getElementById("composer").inert'), false, 'draft editing becomes available after connection');
   assert.equal(await ui('document.activeElement.id'), 'message', 'typing focus returns after the transition guard is released');
   assert.equal(modelRequests.length, 6, 'connection transitions never submit a queued Enter');
+  const git = args => execFileSync('git', args, {cwd: workspace, encoding: 'utf8'}).trim();
+  git(['init', '--quiet']);
+  git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '--allow-empty', '-m', 'base']);
+  const base = git(['rev-parse', 'HEAD']);
+  await ui('$("composer-execution").value="mission"; $("composer-execution").dispatchEvent(new Event("change"))');
+  await waitFor('state.missionInfo?.ready', 'remote Git repository ready');
+  await typeDraft('Check the project while I am away');
+  await ui('$("mission-options").click(); $("mission-duration").value="60"; $("mission-duration").dispatchEvent(new Event("change")); $("mission-background").click(); $("mission-apply").click()');
+  await waitFor('!$("run-mission").disabled && !state.missionInfoPending', 'ready to start');
+  await ui('$("run-mission").click()');
+  await waitFor('state.activeRun === null && !!document.querySelector(".mission-background-card .btn-stop")', 'remote Mission has a host checkpoint');
+  await reopen();
+  await waitFor('document.querySelector(".mission-background-card")?.textContent.includes("Planning")', 'background work survives SSH reconnect');
+  await ui('document.querySelector(".mission-background-card .btn-stop").click()');
+  await waitFor('!!document.querySelector(".mission-background-card .mission-resume")', 'stopped host job can be resumed');
+  assert.ok(await ui('document.querySelector(".mission-background-card").textContent.includes("cancelled")'));
+  assert.equal(git(['rev-parse', 'HEAD']), base);
   console.log('WORKSPACE_SSH_SMOKE_OK');
 }
 

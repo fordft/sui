@@ -23,17 +23,22 @@ struct Setup {
     model: String,
     #[serde(default)]
     api_key: String,
+    #[serde(default)]
+    keep_key: bool,
+    #[serde(default)]
+    create_only: bool,
 }
 
 /// Configuration uses the existing owner-only global profile store. The key
 /// travels only over local stdio or the user's SSH channel, never argv/logs.
 pub fn setup() -> Result<()> {
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    std::io::Read::take(std::io::stdin().lock(), 16 * 1024 + 1).read_line(&mut line)?;
     if line.len() > 16 * 1024 {
         bail!("profile request exceeds 16 KiB");
     }
-    let input: Setup = serde_json::from_str(&line).context("invalid profile request")?;
+    let input: Setup =
+        serde_json::from_str(&line).map_err(|_| anyhow::anyhow!("invalid profile request"))?;
     if input.name.is_empty()
         || input.name.len() > 64
         || !input
@@ -49,23 +54,26 @@ pub fn setup() -> Result<()> {
     ) {
         bail!("unsupported desktop model kind");
     }
-    let url = reqwest::Url::parse(&input.base_url).context("invalid base URL")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("base URL must be HTTP(S) without embedded credentials");
-    }
+    crate::config::validate_setup_url(&input.base_url).context("invalid base URL")?;
     if input.model.trim().is_empty() || input.model.len() > 200 || input.api_key.len() > 8192 {
         bail!("invalid model or API key length");
     }
-    crate::config::save_profile(
+    use crate::config::ProfileKey;
+    let supplied = (!input.api_key.is_empty()).then_some(input.api_key.as_str());
+    let key = match (input.create_only, input.keep_key, supplied) {
+        (true, false, supplied) => ProfileKey::Create(supplied),
+        (false, true, None) => ProfileKey::KeepForServer,
+        (false, false, Some(value)) => ProfileKey::Inline(value),
+        (false, false, None) => ProfileKey::Clear,
+        _ => bail!("choose either the saved key or a replacement"),
+    };
+    crate::config::write_profile(
+        &crate::config::global_path()?,
         &input.name,
         &input.base_url,
         &input.model,
         None,
-        Some(&input.api_key),
+        key,
         Some(&input.kind),
     )?;
     send_line(&json!({"type":"profile_saved","name":input.name}))
@@ -91,8 +99,25 @@ enum Command {
         auditor_profile: Option<String>,
         #[serde(default = "one_worker")]
         max_workers: usize,
+        #[serde(default)]
+        background: bool,
+        persistent_minutes: Option<u64>,
+        max_requests: Option<usize>,
+        #[serde(default)]
+        acceptance: Vec<String>,
+        resume: Option<String>,
     },
     MissionInfo,
+    MissionStatus {
+        directory: String,
+    },
+    StopMission {
+        directory: String,
+    },
+    SetMcpPaused {
+        server: String,
+        paused: bool,
+    },
     ReviewMission {
         request: u64,
         directory: String,
@@ -123,6 +148,40 @@ enum ConversationMode {
     #[default]
     Solo,
     Mission,
+}
+
+// Only a Mission recorded by this conversation may be reopened. The
+// checkpoint reader separately validates owner, permissions and workspace.
+fn checkpoint_dir(directory: &str) -> Result<std::path::PathBuf> {
+    let root = crate::session::runs_root();
+    let relative = Path::new(directory)
+        .strip_prefix(&root)?
+        .to_str()
+        .context("invalid run ID")?;
+    crate::mission::persistence::resolve(&root, relative)
+}
+
+fn annotate_checkpoint(result: &mut Value, workspace: &Path, head: Option<&str>) {
+    let Some(path) = result["run_dir"].as_str() else {
+        return;
+    };
+    if let Ok(status) = checkpoint_dir(path)
+        .and_then(|dir| crate::mission::persistence::status_at(&dir, workspace, head))
+    {
+        if matches!(
+            result["outcome"].as_str(),
+            Some("interrupted" | "background")
+        ) && !status["result"].is_null()
+        {
+            for key in ["outcome", "branch", "accepted_sha"] {
+                result[key] = status["result"][key].clone();
+            }
+        }
+        if result["outcome"] == "background" && status["active"] != true {
+            result["outcome"] = json!("interrupted");
+        }
+        result["checkpoint"] = status;
+    }
 }
 
 async fn mission_info(workspace: &Path) -> Value {
@@ -280,11 +339,34 @@ fn project_event(event: UiEvent) -> (Value, Option<PermissionReply>) {
             json!({"type":"mission_result","run":run,"outcome":outcome,"branch":branch,"accepted_sha":accepted_sha,"run_dir":run_dir}),
             None,
         ),
+        UiEvent::MissionCheck {
+            run,
+            kind,
+            command,
+            ok,
+            elapsed_ms,
+        } => (
+            json!({"type":"mission_check","run":run,"kind":kind,"command":command,"ok":ok,"elapsed_ms":elapsed_ms}),
+            None,
+        ),
+        UiEvent::MissionProgress {
+            run,
+            seconds,
+            used,
+            limit,
+            repairs,
+            completed,
+            total,
+        } => (
+            json!({"type":"mission_progress","run":run,"seconds":seconds,"used":used,"limit":limit,"repairs":repairs,"completed":completed,"total":total}),
+            None,
+        ),
         UiEvent::MissionState(state) => (json!({"type":"mission_state","state":state}), None),
         UiEvent::TaskRows(rows) => (json!({"type":"task_rows","rows":rows}), None),
-        UiEvent::ChangeSet { files, sha } => {
-            (json!({"type":"change_set","files":files,"sha":sha}), None)
-        }
+        UiEvent::ChangeSet { files, sha, base } => (
+            json!({"type":"change_set","files":files,"sha":sha,"base":base}),
+            None,
+        ),
         UiEvent::AuditResult(result) => (json!({"type":"audit_result","result":result}), None),
     }
 }
@@ -462,8 +544,13 @@ pub async fn run(
     let history_truncated =
         all.len() > 30 || all.iter().any(|entry| entry.content.chars().count() > 4000);
     let history: Vec<Value> = all.into_iter().rev().take(30).map(|entry| {
-        let preview: String = entry.content.chars().take(4000).collect();
-        json!({"role":if entry.role == "user" { "user" } else { "assistant" },"content":if preview.len() < entry.content.len() { format!("{preview}\n… [preview truncated]") } else { preview }})
+        let body = if entry.role == "runtime" {
+            let text = entry.content.trim_start_matches("<runtime_observation>\n");
+            let text = text.split("\nRun records:").next().unwrap_or(text);
+            text.split("\nThis is runtime activity").next().unwrap_or(text)
+        } else { entry.content.as_str() };
+        let preview: String = body.chars().take(4000).collect();
+        json!({"role":entry.role,"content":if preview.len() < body.len() { format!("{preview}\n… [preview truncated]") } else { preview }})
     }).collect::<Vec<_>>().into_iter().rev().collect();
     if let Some(saved) = &saved {
         if saved
@@ -491,7 +578,7 @@ pub async fn run(
     let session_allow = Arc::new(AtomicBool::new(false));
     let selected_profile = prof.clone();
     let web = Some(crate::web::WebService::new(crate::web::load_cfg(None)));
-    let solo = crate::tui::start_solo_with_continuation(
+    let mut solo = crate::tui::start_solo_with_continuation(
         prof,
         workspace.clone(),
         dir.clone(),
@@ -530,11 +617,28 @@ pub async fn run(
                 })
                 .map(|e| e["data"]["handoff"].clone())
         });
-    let mission_results = saved
+    let mut mission_results = saved
         .as_ref()
         .or(source.as_ref())
         .map(|s| crate::continuation::mission_results(&s.events))
         .unwrap_or_default();
+    let mut background = std::collections::HashSet::new();
+    if !mission_results.is_empty() {
+        let head = crate::mission::worktree::head(&workspace).await.ok();
+        for result in &mut mission_results {
+            let pending = result["outcome"] == "background" || result["outcome"] == "interrupted";
+            annotate_checkpoint(result, &workspace, head.as_deref());
+            if pending {
+                if let Some(directory) = result["run_dir"].as_str() {
+                    if result["checkpoint"]["active"] == true {
+                        background.insert(directory.to_owned());
+                    } else if result["checkpoint"]["result"].is_object() {
+                        solo.background_result(directory, &result["checkpoint"]["result"])?;
+                    }
+                }
+            }
+        }
+    }
     let mut review_directories: std::collections::HashSet<String> = mission_results
         .iter()
         .filter_map(|r| r["run_dir"].as_str().map(String::from))
@@ -542,6 +646,7 @@ pub async fn run(
     drop(saved);
     drop(source);
     let mission = mission_info(&workspace).await;
+    let mcp = solo.mcp.inventory();
     let (command_tx, mut command_rx) = mpsc::channel::<Result<Command, String>>(4);
     std::thread::spawn(move || {
         use std::io::Read;
@@ -573,7 +678,7 @@ pub async fn run(
         }
     });
     send_line(
-        &json!({"type":"hello","conversation_id":solo.conversation_id,"version":env!("CARGO_PKG_VERSION"),"workspace":workspace,"profile":profile,"model":model,"model_name":model_name,"reasoning_levels":reasoning_levels,"catalog_warning":catalog.as_ref().and_then(|c| c.warning.as_ref()),"reasoning_effort":reasoning_effort,"reasoning_choices":reasoning_choices,"recovered":recovered,"conversation_mode":conversation_mode,"last_mission_task":last_mission_task,"mission":mission,"mission_results":mission_results,"approval":"ask","image_input":image_input,"kind":if chatgpt { "chatgpt" } else { "" },"run_id":dir.file_name().unwrap_or_default().to_string_lossy(),"history":history,"history_truncated":history_truncated,"continuation":handoff_info}),
+        &json!({"type":"hello","conversation_id":solo.conversation_id,"version":env!("CARGO_PKG_VERSION"),"workspace":workspace,"profile":profile,"model":model,"model_name":model_name,"reasoning_levels":reasoning_levels,"catalog_warning":catalog.as_ref().and_then(|c| c.warning.as_ref()),"reasoning_effort":reasoning_effort,"reasoning_choices":reasoning_choices,"recovered":recovered,"conversation_mode":conversation_mode,"last_mission_task":last_mission_task,"mission":mission,"mcp":mcp,"mission_results":mission_results,"approval":"ask","image_input":image_input,"kind":if chatgpt { "chatgpt" } else { "" },"run_id":dir.file_name().unwrap_or_default().to_string_lossy(),"history":history,"history_truncated":history_truncated,"continuation":handoff_info}),
     )?;
     let mut pending: std::collections::HashMap<
         u64,
@@ -607,7 +712,37 @@ pub async fn run(
                         if !sent { bail!("agent session closed"); }
                     }
                 }
+                Some(Ok(Command::SetMcpPaused {server,paused})) => {
+                    let error=if active.is_some(){ Some("Finish or stop the current run first".to_string()) }
+                        else {solo.pause_mcp(&server,paused).err().map(|err|err.to_string())};
+                    send_line(&json!({"type":"mcp_settings","mcp":solo.mcp.inventory(),"error":error}))?;
+                }
                 Some(Ok(Command::MissionInfo)) => send_line(&json!({"type":"mission_info","mission":mission_info(&workspace).await}))?,
+                Some(Ok(cmd @ (Command::MissionStatus { .. } | Command::StopMission { .. }))) => {
+                    let stop = matches!(cmd, Command::StopMission { .. });
+                    let directory = match cmd {
+                        Command::MissionStatus { directory } | Command::StopMission { directory } => directory,
+                        _ => unreachable!(),
+                    };
+                    let result = async {
+                        if !review_directories.contains(&directory) { bail!("Choose a Mission from this conversation"); }
+                        let dir = checkpoint_dir(&directory)?;
+                        let mut status = crate::mission::persistence::status(&dir, &workspace).await?;
+                        if stop && status["active"] == true {
+                            crate::mission::persistence::request_stop(&dir)?;
+                            status["stop_requested"] = json!(true);
+                        }
+                        if status["active"] == false && status["result"].is_object() && background.remove(&directory) {
+                            solo.background_result(&directory, &status["result"])?;
+                        }
+                        Ok::<_,anyhow::Error>(status)
+                    }.await;
+                    let response = match result {
+                        Ok(status) => json!({"type":"mission_status","run_dir":directory,"checkpoint":status}),
+                        Err(error) => json!({"type":"mission_status","run_dir":directory,"error":error.to_string()}),
+                    };
+                    send_line(&response)?;
+                }
                 Some(Ok(Command::ReviewMission { request, directory, file, agent, worktree })) => {
                     let result = async {
                         if active.is_some() { bail!("Wait for the current turn before opening recorded Mission results"); }
@@ -624,30 +759,49 @@ pub async fn run(
                         send_line(&json!({"type":"mission_review","request":request,"error":"Review exceeds the display limit; inspect the run journal or branch directly"}))?;
                     } else { send_line(&response)?; }
                 }
-                Some(Ok(Command::RunMission { run, text, images, worker_profile, auditor_profile, max_workers })) => {
-                    let objective = if text.trim().is_empty() { last_mission_task.clone() } else { text };
+                Some(Ok(Command::RunMission { run, text, images, worker_profile, auditor_profile, max_workers, background, persistent_minutes, max_requests, acceptance, resume })) => {
+                    let objective = if resume.is_some() {
+                        String::from("Resume the recorded Mission")
+                    } else if text.trim().is_empty() { last_mission_task.clone() } else { text.clone() };
                     let preparation = async {
                         if active.is_some() { bail!("a turn is already running"); }
                         if run == 0 || objective.trim().is_empty() || objective.len() > MAX_MESSAGE { bail!("provide a mission objective of at most 65536 bytes"); }
                         if !images.is_empty() { bail!("Send images to the coordinator before running the mission"); }
-                        if !(1..=2).contains(&max_workers) { bail!("choose one or two workers"); }
-                        crate::mission::worktree::preflight(&workspace).await?;
+                        if !(1..=crate::mission::MAX_WORKERS).contains(&max_workers) { bail!("choose 1–4 workers"); }
+                        let base = crate::mission::worktree::preflight(&workspace).await?;
+                        crate::mission::plan::validate_commands(&acceptance)?;
+                        let persistent = match persistent_minutes {
+                            Some(minutes) => Some(crate::mission::Budget::new(minutes.saturating_mul(60), max_requests.unwrap_or(crate::mission::persistence::DEFAULT_REQUESTS))?),
+                            None if background || max_requests.is_some() || resume.is_some() => bail!("Choose a persistent time budget"),
+                            None => None,
+                        };
+                        let prior = if let Some(path) = resume.as_deref() {
+                            if !text.trim().is_empty() || !acceptance.is_empty() { bail!("Resume uses the original objective and checks"); }
+                            if !review_directories.contains(path) { bail!("Choose a Mission from this conversation"); }
+                            let dir = checkpoint_dir(path)?;
+                            let status = crate::mission::persistence::status_at(&dir, &workspace, Some(&base))?;
+                            if status["resumable"] != true || status["base"] != base { bail!("Checkpoint is active, accepted, or the project's HEAD has changed"); }
+                            Some(dir)
+                        } else { None };
+                        let options = crate::mission::Options { persistent, background, expected_base: Some(base), acceptance, resume:prior, ..Default::default() };
                         let resolve = |name: Option<String>| -> Result<crate::config::Profile> {
                             match name.filter(|n| !n.is_empty()) {
                                 Some(name) if name != profile => crate::config::resolve_profile(&name, None),
                                 _ => Ok(selected_profile.clone()),
                             }
                         };
-                        Ok((resolve(worker_profile)?, resolve(auditor_profile)?))
+                        Ok((resolve(worker_profile)?, resolve(auditor_profile)?, options))
                     }.await;
                     match preparation {
                         Err(error) => send_line(&json!({"type":"send_error","run":run,"message":error.to_string()}))?,
-                        Ok((worker, auditor)) => {
+                        Ok((worker, auditor, options)) => {
                             stopped.store(false, Ordering::SeqCst);
-                            pending.clear(); active = Some(run); last_mission_task = objective.clone();
+                            pending.clear(); active = Some(run);
+                            if resume.is_none() { last_mission_task = objective.clone(); }
                             let al = crate::config::agent_limits(&workspace);
                             let session = format!("desktop-{:032x}",rand::random::<u128>());
                             let cfg = crate::mission::MissionCfg {
+                                options,
                                 repo:workspace.clone(), run_dir:dir.join(&session), control:selected_profile.clone(), worker, auditor:Some(auditor), objective,
                                 max_workers, session, keep_worktrees:false,
                                 request_timeout:std::time::Duration::from_millis(al.request_timeout_ms), task_timeout:std::time::Duration::from_secs(900),
@@ -718,7 +872,17 @@ pub async fn run(
                 Some(event) => {
                     let (mut value, reply) = project_event(event);
                     if value["type"] == "mission_result" {
-                        if let Some(directory) = value["run_dir"].as_str() { review_directories.insert(directory.to_string()); }
+                        let head = crate::mission::worktree::head(&workspace).await.ok();
+                        let launched = value["outcome"] == "background";
+                        annotate_checkpoint(&mut value, &workspace, head.as_deref());
+                        if let Some(directory) = value["run_dir"].as_str() {
+                            review_directories.insert(directory.to_string());
+                            if launched && value["checkpoint"]["active"] == true {
+                                background.insert(directory.to_owned());
+                            } else if launched && value["checkpoint"]["result"].is_object() {
+                                solo.background_result(directory, &value["checkpoint"]["result"])?;
+                            }
+                        }
                     }
                     if let Some((_, scope, reply)) = reply {
                         next_permission = next_permission.checked_add(1).context("permission sequence exhausted")?;

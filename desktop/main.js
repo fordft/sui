@@ -1,4 +1,18 @@
 const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
+// Some AppImage launchers automatically opt out of Chromium's sandbox
+// when Linux user namespaces are unavailable. Never load a packaged
+// renderer or an external preview in that mode.
+if (app.isPackaged) {
+  if (app.commandLine.hasSwitch('no-sandbox')) {
+    const help = process.platform === 'linux'
+      ? 'Install the SUI Desktop .deb on Debian or Ubuntu, or use the Sui terminal app.'
+      : 'Restart SUI Desktop without the --no-sandbox flag.';
+    dialog.showErrorBox('SUI Desktop needs the browser sandbox', help);
+    app.exit(1);
+  }
+  app.enableSandbox();
+}
+
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const net = require('node:net');
@@ -203,7 +217,7 @@ function installRemoteSui(item) {
   if (item.kind !== 'ssh') throw new Error('Remote installation requires an SSH host.');
   const host = validateHost(item.host);
   const script = fs.readFileSync(app.isPackaged ? path.join(process.resourcesPath, 'install.sh') : path.resolve(__dirname, '../install.sh'));
-  const command = 'sh -s && { "$HOME/.sui/bin/sui" --desktop-protocol 6 desktop-bridge --help >/dev/null 2>&1 && "$HOME/.sui/bin/sui" --desktop-protocol 6 desktop-provider --help >/dev/null 2>&1 || { echo "Installed SUI needs the current Desktop protocol; update SUI on this host." >&2; exit 1; }; }';
+  const command = 'sh -s && { "$HOME/.sui/bin/sui" --desktop-protocol 7 desktop-bridge --help >/dev/null 2>&1 && "$HOME/.sui/bin/sui" --desktop-protocol 7 desktop-provider --help >/dev/null 2>&1 || { echo "Installed SUI needs the current Desktop protocol; update SUI on this host." >&2; exit 1; }; }';
   const child = spawn('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=12', '--', host, command], { stdio: ['pipe', 'pipe', 'pipe'] });
   return new Promise((resolve, reject) => {
     let output = '', settled = false;
@@ -252,6 +266,7 @@ function createBrowser() {
 }
 
 function showBrowser() {
+  if (!browser || !window) return;
   if (!window.contentView.children.includes(browser)) window.contentView.addChildView(browser);
 }
 
@@ -443,7 +458,7 @@ function registerIpc() {
   ipcMain.handle('sui:preview-remote', (_event, port) => openRemotePreview(port));
   ipcMain.handle('sui:browser-bounds', (_event, bounds) => { browserBounds(bounds); return true; });
   ipcMain.handle('sui:browser-show', () => { showBrowser(); return true; });
-  ipcMain.handle('sui:browser-hide', () => { if (window.contentView.children.includes(browser)) window.contentView.removeChildView(browser); return true; });
+  ipcMain.handle('sui:browser-hide', () => { if (window && browser && window.contentView.children.includes(browser)) window.contentView.removeChildView(browser); return true; });
   ipcMain.handle('sui:chrome', (_event, theme) => {
     if (!CHROME[theme] || !window || window.isDestroyed()) return false;
     window.setBackgroundColor(CHROME[theme].color);

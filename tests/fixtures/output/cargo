@@ -1,0 +1,18 @@
+#!/bin/bash
+# A predictable cargo-shaped command for tests/output_compaction.rs.
+printf 'run\n' >> runs.txt
+printf '%s\n' "$@" > argv.txt
+if [ -f sleep.txt ]; then
+  printf '%s\n' "$$" > pid.txt
+  exec /bin/sleep 30
+fi
+/bin/cat stdout.txt
+if [ -f escape.txt ]; then
+  # Linux only. Keep stdout open past the parent's exit to test pipe draining.
+  /usr/bin/setsid /bin/bash -c 'printf "%s\n" "$$" > escaped-pid.txt; exec /bin/sleep 30' &
+  while [ ! -f escaped-pid.txt ]; do /bin/sleep 0.01; done
+  exit 0
+fi
+/bin/cat stderr.txt >&2
+IFS= read -r fixture_status < status.txt
+exit "$fixture_status"

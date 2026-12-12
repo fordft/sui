@@ -13,6 +13,7 @@ pub fn read_only_tool(name: &str, args: &serde_json::Value) -> bool {
             | "code_context"
             | "read_tool_output"
             | "session_info"
+            | "mcp_list"
             | "skill"
             | "view_image"
             | "web_search"
@@ -63,7 +64,10 @@ impl Discussion {
                     }
                 }
                 Some("task") => {
-                    mission_run = data["mode"] == "mission-run";
+                    mission_run = matches!(
+                        data["mode"].as_str(),
+                        Some("mission-run" | "mission-resume")
+                    );
                     raw_task = data["task"].is_string();
                     if let Some(text) = data["task"].as_str() {
                         discussion.record("user", text);
@@ -119,6 +123,9 @@ pub fn summary(
     sha: Option<&str>,
     run_dir: &std::path::Path,
 ) -> String {
+    if outcome == "background" {
+        return format!("Mission result: Started in the background on the project host.\nRun records: {}\nCheck the current status before claiming completion.", run_dir.display());
+    }
     format!("Mission result: {}\nBranch: {}\nAccepted commit: {}\nRun records: {}\nThe original checkout was not updated. Inspect the candidate branch before applying it.", crate::provider::truncate(outcome, 2000), branch.unwrap_or("none"), sha.unwrap_or("none"), run_dir.display())
 }
 
